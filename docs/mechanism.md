@@ -21,7 +21,7 @@ README 只讲用起来是什么样。这一份讲投递、来源、界面、压�
 { "kind": "agent-message", "form": "relay", "senderSessionId": "session-…" }
 ```
 
-三键是宿主的，不是我们的：多一个键或少一个键，宿主的会话格式校验会抛 `SessionFormatError`；`form` 用 `relay`（另一个 agent 说给它的话），不用 `notice`（那表示运行时在陈述某个子代理的下场）。
+`form` 用 `relay`（另一个 agent 说给它的话），不用 `notice`（那表示运行时在陈述某个代理的下场）。宿主对来源其实只有一条硬要求：`source.kind` 是**非空字符串且不是 `'plugin'`**，未知 kind 原样保留（`dsh-session-format-v3-to-v4/src/message-sources.ts` 的 `assertV4MessageSources`；它自己的 `MessageSourceMap` 就是「每个生产者在自己的模块里声明 kind」的可合并类型，没有统一的兜底 kind）。所以**每个来源各用各的 kind**：peer 消息是 `agent-message`，回执是 `session-receipt`（见下面「回执挑的信号」）。
 
 因此这条消息**在宿主眼里不是 user 消息**：
 
@@ -105,6 +105,27 @@ README 只讲用起来是什么样。这一份讲投递、来源、界面、压�
 - **上限 200 条，只在写时淘汰**（最久未用的先丢）。读时淘汰会让「读」变成一次修改，正好删掉别人正在找的证据。
 
 时间取的是**消息被铸出来的那一刻**（发送方调用工具的时间），不是文件的 mtime——复制、备份、同步都会改 mtime。
+
+## 回执挑的信号
+
+派发之后「对方到底做完了没有」没有回调可用，只有宿主的两个事件面：
+
+| 信号 | 是什么 | 为什么没选它（单独） |
+|---|---|---|
+| `session/event` 的 `turn/end` | 目标每结束一轮就有一条（`{ turn, reason }`） | 一个任务干十轮就发十条回执，比没有还吵 |
+| `agent/status` 的 `idle` | 宿主的 agent 驱动停下来（`AgentStatus = 'idle' \| 'running'`） | 单独看它**可能是瞬态**：`kick()` 的 finally 里先报 idle，若此时收件箱还有排队的唤醒，它立刻又跑起来 |
+
+所以默认档（`receipts: 'idle-only'`）挑的是 **`idle` + 复核**：收到 `agent/status` 的 `idle` 后，先查一次票据，再确认 `agent.status` 仍是 `idle`、`agent.inbox.hasPending` 为假，然后等 500ms 再复核一次才发。看到的是「真的静下来了」，不是「刚喘了口气」。
+
+`all` 档直白地按 `turn/end` 一条一轮地发（同一轮重复投递的事件按 `turn` 去重），静下来那一次只销票、不再发。`off` 档两处都不注册。
+
+票据落盘（`lib/receiptstore.js`，同目录的 `receipts.json`，路径与 `peers.json` 一样，`SESSION_MAILBOX_STATE` 同样能改）：
+
+- **写点只有一个**：`send_session_message` 投递成功后 `recordDispatchTicket`（`caller → target` 一对一张，后一次派发覆盖前一张并重置成 open）。
+- **送出即销**：回执真的投进调用方收件箱后才 `recordReceiptSent`（open → `done` + `doneAt`）。送不到就保持 open，下次它静下来再试。所以重启**不会重发**，也不会假装已经发过。
+- `list_sessions` 的 `reply: 'done'` 就是读这张表：边表说「未回信」、票据说「已完工」，两个条件同时成立才显示 `已完工（…前）未回信`。
+
+回执自己的来源是 `{ kind: 'session-receipt', form: 'notice', summary, senderSessionId, dispatchedAt }`——与 `agent-message` 是两个 kind，网页里同样是折叠的上下文行，但程序化判断能分开；`form: 'notice'` 要求带 `summary`，宿主会截到 120 字符。回执**不是派发**，不记票据，因此不会引出第二条回执；投递用 `followup`，不切进调用方正在进行的步骤。
 
 ## 收信方还没有工具的那个窗口
 

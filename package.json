@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-mailbox",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "check": "npm test"
@@ -46,6 +46,7 @@
     "./pure": "./lib/pure.js",
     "./create": "./lib/create.js",
     "./deliver": "./lib/deliver.js",
+    "./receipts": "./lib/receipts.js",
     "./package.json": "./package.json"
   },
   "engines": {

@@ -50,6 +50,9 @@ const makeAgent = (id, status) => ({
 /** A ctx holding exactly the services these code paths touch. */
 const makeCtx = ({ agents, commands, meter, failInitiator = false }) => {
   const registered = new Map()
+  // `apply` subscribes to the host event bus for dispatch receipts; these tests
+  // never emit, they only need the subscription itself to succeed.
+  const listeners = []
   const workspaceRegistry = { archivedSessionIds: [] }
   const ctx = {
     get(name) {
@@ -59,6 +62,10 @@ const makeCtx = ({ agents, commands, meter, failInitiator = false }) => {
       if (name === 'sessions') return { flush() {} }
       if (name === 'workspaceRegistry') return workspaceRegistry
       return undefined
+    },
+    on: (name, listener) => {
+      listeners.push({ name, listener })
+      return () => {}
     },
     agents: {
       list: () => agents,
@@ -74,7 +81,7 @@ const makeCtx = ({ agents, commands, meter, failInitiator = false }) => {
     systemPrompt: { context: () => {}, getContextOrder: () => 0 },
     workspaceRegistry,
   }
-  return { ctx, registered }
+  return { ctx, registered, listeners }
 }
 
 const boot = (commands, meter, options = {}) => {

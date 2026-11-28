@@ -32,17 +32,18 @@
 6. **拒绝动调用者自己**：`archive_sessions` 没有越过的开关；`delete_workspaces` 的 `force: true` 也不许删掉持有调用者的工作区。
 7. **`compact_session` 不排队、不重试，也不等待**：调用只负责「开压」就把 `status: 'started'` 返回，压缩结果稍后以一条消息送回**调用方**（`followup`，对方空闲与否都能收到）。`busy` 原样透传给调用方，且必须是**同步**失败——判得起的错（busy / 找不到 / 归档 / 没有命令运行时 / 子代理调用）一律走返回值或抛出，绝不留到那条通知里。它可以预检「正在跑 turn」，但**不能**靠 `agent.status` 判断维护期——压缩进行中它仍报 `idle`，所以「同一目标正在压」只能靠插件自己的内存集合（`compacting`）判断，第二次调用回 `already-running`。
 8. **数字三态，缺的一端不填**：压缩前后的读数只有三种结局——两端都有、只读得到一端、两端都读不到（没有 token 计量器）。它们现在只体现在**通知文案**里（返回值已不带计数，见第 7 条）：缺的一端写 `?`，两端都缺就明说「压了，但读不到前后大小」，**不编 0**。
-9. **消息来源只能是宿主那三键**：`{ kind: 'agent-message', form: 'relay', senderSessionId }`。多一个少一个键，宿主的会话格式校验会抛 `SessionFormatError`。
+9. **来源是「谁声明的 kind」，不是三键白名单**：peer 消息用宿主给 agent-to-agent 定的 `{ kind: 'agent-message', form: 'relay', senderSessionId }`；回执用本插件自己的 `{ kind: 'session-receipt', form: 'notice', summary, senderSessionId, dispatchedAt }`。宿主的格式校验（`dsh-session-format-v3-to-v4/src/message-sources.ts` 的 `assertV4MessageSources`）只要求 `source.kind` 是**非空字符串且不是 `'plugin'`**，未知 kind 原样保留；`form: 'notice'` 必须带 `summary`，宿主会截到 `CONTEXT_SUMMARY_MAX_CHARS = 120`。**回执不许复用 `agent-message`**：复用就分不清「peer 说的话」和「运行时在报状态」，对方还可能把它当成要回的信（那正是回执要避免的死循环）。
 10. **子代理在 `execute` 期被拒**，不是在注册期：工具对子代理仍然可见（可见性是宿主注册表的），由 `execute` 里检查并报错。
 11. **`lib/` 下只许 `node:` 内置**；测试只许 `node:test` + `node:assert`。这是它能被 `link:` 进没有 `node_modules` 的 profile 的前提。
 12. **每个工具都必须 `ctx.tools.register(defineTool(...))`**：漏注册的后果是插件加载成功、工具零个、加载器还不报错。
+13. **回执只在「派发」这条路径上记票，送出即销**：`send_session_message` 投递成功后才 `recordDispatchTicket`；回执真送达了才 `recordReceiptSent`（open → done），送不到就保持 open 等下一次机会。回执**本身不记票**、不触发任何二次投递，投递一律 `followup`，**绝不用 `steer`**（状态通知不许切进调用方正在进行的步骤）。票据与边表一样：读路径纯读，淘汰只在写路径。
 
 ## 验证清单（改完就跑，别口头说「应该没问题」）
 
 ```powershell
 node --check plugins/session-mailbox/index.js
 node --check plugins/session-mailbox/lib/*.js
-node --test plugins/session-mailbox/test/*.test.mjs     # 82 条
+node --test plugins/session-mailbox/test/*.test.mjs     # 97 条
 node scripts/compat-check.mjs                           # 读 app.asar 断言宿主接口
 ```
 

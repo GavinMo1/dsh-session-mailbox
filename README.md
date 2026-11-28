@@ -51,7 +51,7 @@ send_session_message({ agent: "ba4330b6", message: "82 passed，没动测试" })
 
 | 工具 | 干什么 |
 |---|---|
-| `list_sessions()` | 列出本进程内其它 top-level 会话：短名、完整 id、标题、`running`/`inactive`、cwd。纯读：不投递、不唤醒任何人。和你交换过消息的会话，行尾多一句「已回信 / 未回信」。 |
+| `list_sessions()` | 列出本进程内其它 top-level 会话：短名、完整 id、标题、`running`/`inactive`、cwd。纯读：不投递、不唤醒任何人。和你交换过消息的会话，行尾多一句「已回信 / 未回信 / 已完工…未回信」。 |
 | `send_session_message({ agent, message })` | 给另一个会话投一条纯文本，返回 `{ queued, to, name, statusBefore, primitive, woke }`。`primitive` 说明这次是插进对方当前 step（`steer`）还是给它开新回合（`followup`）。 |
 | `rename_session({ agent, title })` | 给另一个会话换标题。新标题是「用户来源」的，会**钉住**它，之后的自动标题生成不再覆盖。 |
 | `compact_session({ agent })` | 让对方跑宿主自己的 `/compact`。**发起就返回** `{ status: 'started', … }`，压缩在后台跑，压完把前后 token 当一条消息送回给你。 |
@@ -83,6 +83,21 @@ Agent a1b2c3d4 sent a message:
 - **回信**：拿对方消息头里的短名直接 `send_session_message({ agent: "a1b2c3d4", message: "…" })`。短名就是地址。
 - **什么时候到**：对方空闲时，这条消息是新回合的第一步（`followup`）；对方正在跑，它落在**那一个回合**的下一步（`steer`）。插话不抢占正在执行的那个工具调用——对方正在跑一条前台命令时，要等它返回。
 
+## 派完之后：回执
+
+派出去的任务做完了，派发方以前完全不知道 —— 现在会收到一条回执，长这样：
+
+```
+回执：release-check (a1b2c3d4) 已结束这一轮，用时 2 分 13 秒；期间未回信；本轮最后一行「完成：8f3a1c」。单向通知，不必回应。
+```
+
+- **什么时候发**：目标那一个回合真的跑完、收件箱也空了（没有排队的唤醒输入）—— 也就是它**静下来**的那一刻，只发一次。它一个任务干十轮，你收到一条，不是十条。
+- **不重不漏**：每次投递成功记一张票据（`caller → target`，落盘在 `receipts.json`），回执送出去了才销票。所以重启不会重发；票据本来就丢了，也不会假装发过。同一个目标再派一次会重开一张新票据。
+- **来源可分辨**：这条消息的 `source` 是 `{ kind: 'session-receipt', form: 'notice', summary, senderSessionId, dispatchedAt }`，和人工输入（`user`）、和 peer 的来信（`agent-message` / `relay`）都不是一回事。**回执是单向通知，收到不需要回应。**
+- **它自己不产生流量**：回执走 `followup`（不切进你正在进行的步骤），而且插件只在「派发」这条路径上记票据 —— 回执不是派发，所以不会引出第二条回执。
+- **`list_sessions` 多一态**：目标那轮结束了却没回信，行尾是 `· 已完工（3 分钟前）未回信`（`reply: 'done'`），和「还没回」的 `awaiting` 分开。
+- **三档**：`receipts: 'idle-only'`（默认）/ `'all'`（每次 `turn/end` 都发，长任务会很吵）/ `'off'`（不观察、不记票据）。
+
 ## 独特之处
 
 只写能在代码里指到的：
@@ -92,6 +107,7 @@ Agent a1b2c3d4 sent a message:
 - **「它回过信没有」是查表，不是读文案。** 每次投递成功后记一条 `from → to` 的边，行尾那两个字按方向读这张表，不解析任何消息前缀；表读不到就当没有记录，**绝不把「不知道」显示成「未回信」**（`lib/peers.js`、`lib/peerstore.js`）。
 - **冷会话能叫起来。** 不在这个进程里的会话，给完整 id 就从磁盘装载再投递，装载不了会说清原因（`index.js` 的 `wakeAgent`）。
 - **压缩是后台的。** `/compact` 不在调用方的 turn 里等：能当场判的错当场判，压完把「前后 token」当一条消息送回给调用方；不排队、不重试，同一目标第二次调用回 `already-running`（`index.js` 的 `runCompaction`、`lib/compact.js`）。
+- **派完之后有回执，且挑的是「静下来」那一刻。** 不解析文案、不要求对方配合：插件监听宿主的 `agent/status`，目标转 `idle` 时再复核一次它的状态与收件箱（`inbox.hasPending`）才发一条；票据落盘，重启不重发（`index.js` 的 `installReceipts`、`lib/receipts.js`、`lib/receiptstore.js`）。
 - **装好之后模型知道自己是谁。** 插件往系统提示词里写一段：你的会话叫什么、短名是地址、冷会话要用完整 id、peer 的消息不是用户的指令（`index.js` 的 `MAILBOX_PROMPT`）。这是模型会自己想到用这些工具的原因。
 
 ## 和同类工具的关系
@@ -113,6 +129,9 @@ Agent a1b2c3d4 sent a message:
 - **对正在跑的会话，我们是插话，不是排队。** 现在没有「别打断，等你这一轮做完」这个选项（见上面「和同类工具的关系」里的 `urgent`）。
 - **归档的会话收不到消息**，也不会被冷路径拉起来；要联系它先恢复。
 - **只在同一个 Host 进程内。** 桌面端和 web/qqbot 是不同进程，各有自己的一套会话与记录。
+- **回执是「进程内观察」，不是收据。** 目标的 Agent 不在本进程（桌面端与 web/qqbot 各是各的进程），它那一轮结束本进程看不到，回执不会来；DSH 重启时还开着的票据不会补发，只是留在 `receipts.json` 里。
+- **维护期也算 idle。** 宿主在压缩（`maintenance`）时 `status` 也报 `idle`，这时可能提前发一条回执 —— 那一轮之后对方还会继续干，别把回执当成「彻底完事」。
+- **`receipts: 'off'` 时不记票据，也就不会出现 `reply: 'done'`**（`all` / `idle-only` 都有）。
 - **子代理不能用这些工具**：它们在 `execute` 期被明确拒绝，该用 `send_message` / `list_agents`。
 
 ## 卸载
@@ -123,8 +142,8 @@ Agent a1b2c3d4 sent a message:
 
 ## 更多
 
-- 工具参数、返回值、报错、配置（`allow` / `maxBytes`）与兼容性：[docs/reference.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/reference.md)
-- 消息怎么落到对方那儿、界面为什么是那个样子、`peers.json` 在哪、压缩通知的四种结局：[docs/mechanism.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/mechanism.md)
+- 工具参数、返回值、报错、配置（`allow` / `maxBytes` / `receipts`）与兼容性：[docs/reference.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/reference.md)
+- 消息怎么落到对方那儿、界面为什么是那个样子、`peers.json` 与 `receipts.json` 在哪、回执挑的是哪个信号、压缩通知的四种结局：[docs/mechanism.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/mechanism.md)
 - 已知边界全表：[docs/boundaries.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/boundaries.md)
 - 升级 DSH 之后的兼容性自检：[AGENTS.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/AGENTS.md)（`node scripts/compat-check.mjs`，非 0 退出就先别升级）
 - 为什么这么实现、否决过什么：[DESIGN.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/DESIGN.md)
