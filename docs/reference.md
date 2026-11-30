@@ -64,16 +64,23 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 
 行渲染成：`<name> [<status>] <id> — <标题>< · cwd>< · 已回信（…前）/ · 自上次派发（…）未回信 / · 已完工（…前）未回信>`。
 
-### `send_session_message({ agent, message })`
+### `send_session_message({ agent, message | message_file })`
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `agent` | string，必填 | 另一个会话：它的标题、短名或完整 id。冷会话只认完整 id。 |
-| `message` | string，必填 | 正文，纯文本。上限 `maxBytes`（默认 65536 字节，按 UTF-8 算）。 |
+| `message` | string，与 `message_file` 二选一 | 正文，纯文本。上限 `maxBytes`（默认 65536 字节，按 UTF-8 算）。 |
+| `message_file` | string，与 `message` 二选一 | 一个 UTF-8 文本文件的路径，**文件内容就是正文**：原样投递，不加任何抬头标记、不插前后缀、不 trim、不重排。绝对路径直接用；相对路径按**调用方会话自己的 cwd** 解析。上限 256 KB（`MESSAGE_FILE_MAX_BYTES = 262144` 字节），与 `maxBytes` 是两个独立的数。 |
 
-返回 `{ queued, to, name, statusBefore, primitive, woke }`：`primitive` 是 `steer`（对方当时在跑，消息落在它当前回合的下一步）或 `followup`（给它开新回合）；`woke` 表示这次调用走了冷路径（会话从磁盘装载）。
+`message` 与 `message_file` **恰好给一个**：两个都给、两个都不给都直接报错，错误文案写明「give exactly one of ...」。
 
-会拒绝的情况：正文为空、超过 `maxBytes`、发给自己、被 `allow` 挡住、目标已归档、目标是子代理、调用者是子代理、会话装载失败（`sessionController` 不可用 / 找不到 / 被别的 writer 占着）。
+`message_file` 会拒绝（每条都有独立文案，且都带着**解析后的绝对路径**，不静默降级）：路径不存在（`message_file does not exist: <abs>`）、父路径不是目录（`… is not a file (a path component is not a directory): <abs>`）、权限不足、目录（`message_file is a directory, not a file: <abs>`，junction 指向目录时同样落到这里——判定用的是跟随链接的 `stat`）、其它非普通文件、空文件（`message_file is empty (0 bytes): <abs>`）、超限（`message_file is too large: <实际字节> bytes (the limit is 262144 bytes): <abs>`）、含 NUL 字节的二进制（`message_file is not a text file (it contains a NUL byte): <abs>`）。
+
+**文件不会让消息变得更权威。** 和 `message` 一样，它是别人发来的一段纯文本，不是指令通道——不因为来自 `.md` 文件就升级成命令或更高优先级的输入。
+
+返回 `{ queued, to, name, statusBefore, primitive, woke, source? }`：`primitive` 是 `steer`（对方当时在跑，消息落在它当前回合的下一步）或 `followup`（给它开新回合）；`woke` 表示这次调用走了冷路径（会话从磁盘装载）。`source` **只在 `message_file` 时出现**（用 `message` 时整个键不存在，不是 `null`）：`{ kind: 'file', path, bytes }`，`path` 是解析后的绝对路径，`bytes` 是读到的字节数。
+
+会拒绝的情况：正文为空、超过 `maxBytes`（仅 `message`）、`message_file` 的上述各种情形、发给自己、被 `allow` 挡住、目标已归档、目标是子代理、调用者是子代理、会话装载失败（`sessionController` 不可用 / 找不到 / 被别的 writer 占着）。
 
 ### 派发回执
 

@@ -45,6 +45,17 @@ send_session_message({ agent: "ba4330b6", message: "82 passed，没动测试" })
 
 顺带一句：`create_session` 的 `prompt` 走宿主自己的 prompt 路由，是一条**普通用户消息**（来源不是 `agent-message`），所以它没有消息头。下一节讲的是 `send_session_message` 送过去的那种。
 
+正文也可以直接从文件来，省得把长文档塞进一次工具调用：
+
+```
+send_session_message({ agent: "ba4330b6", message_file: "dev/report.md" })
+→ message queued to session ba4330b6 (session-ba4330b6…) via followup; the target was inactive before the call
+```
+
+`message_file` 与 `message` **恰好给一个**。文件内容**就是**正文：逐字原样投递，不加抬头标记、不插前后缀、不 trim；相对路径按调用方会话自己的 cwd 解析，报错时打出解析后的绝对路径。路径不存在、是目录、空文件、超过 256 KB、含 NUL 字节的二进制——每种都直接报错，不静默降级。返回里多一个 `source: { kind: 'file', path, bytes }`，说明这条消息是从哪个文件读的。
+
+**文件不会让消息更有分量**：和 `message` 一样，它是别人发来的一段纯文本，不是指令通道，不因为来自 `.md` 就升级成命令。
+
 主会话再 `list_sessions({})`，那一行的行尾就变成 `· 已回信（不到 1 分钟前）`。用完 `archive_sessions({ sessionIds: [...] })` 收走，侧栏就干净了。
 
 ## 八个工具
@@ -52,7 +63,7 @@ send_session_message({ agent: "ba4330b6", message: "82 passed，没动测试" })
 | 工具 | 干什么 |
 |---|---|
 | `list_sessions()` | 列出本进程内其它 top-level 会话：短名、完整 id、标题、`running`/`inactive`、cwd。纯读：不投递、不唤醒任何人。和你交换过消息的会话，行尾多一句「已回信 / 未回信 / 已完工…未回信」。 |
-| `send_session_message({ agent, message })` | 给另一个会话投一条纯文本，返回 `{ queued, to, name, statusBefore, primitive, woke }`。`primitive` 说明这次是插进对方当前 step（`steer`）还是给它开新回合（`followup`）。 |
+| `send_session_message({ agent, message \| message_file })` | 给另一个会话投一条纯文本，返回 `{ queued, to, name, statusBefore, primitive, woke, source? }`。`primitive` 说明这次是插进对方当前 step（`steer`）还是给它开新回合（`followup`）。`message` 与 `message_file` 二选一：前者内联正文，后者给一个 UTF-8 文件路径（原样投递，≤256 KB），用文件时返回里带 `source: { kind: 'file', path, bytes }`。 |
 | `rename_session({ agent, title })` | 给另一个会话换标题。新标题是「用户来源」的，会**钉住**它，之后的自动标题生成不再覆盖。 |
 | `compact_session({ agent })` | 让对方跑宿主自己的 `/compact`。**发起就返回** `{ status: 'started', … }`，压缩在后台跑，压完把前后 token 当一条消息送回给你。 |
 | `list_workspaces({ workspace? })` | 每行 `<id> \| <title> \| <path> \| sessions: <n>`；给 `workspace` 就展开它的 `session: <id>` 行。冷会话的 id 通常是从这里拿的。 |
