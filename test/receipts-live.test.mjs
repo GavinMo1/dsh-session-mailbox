@@ -95,13 +95,25 @@ const makeCtx = (agents) => {
   return { ctx, registered, listeners, emit }
 }
 
-/** Fresh state directory per test: the ticket file is the subject of the test. */
-const boot = ({ receipts } = {}) => {
+/**
+ * Fresh state directory per test: the ticket file is the subject of the test.
+ *
+ * `receiptsQuietMs: 0` by default here on purpose. These tests are about WHEN a
+ * receipt is owed and what it carries; the batching window is timed in
+ * receipts-batch.test.mjs. A non-zero window would only make every assertion here
+ * wait half a minute to see the same thing.
+ */
+const boot = ({ receipts, receiptsQuietMs = 0, receiptsBatchMax } = {}) => {
   process.env[STATE_ENV] = mkdtempSync(join(tmpdir(), 'mailbox-receipts-state-'))
   const caller = makeAgent(CALLER_ID)
   const target = makeAgent(TARGET_ID)
   const built = makeCtx([caller, target])
-  apply(built.ctx, receipts === undefined ? {} : { receipts })
+  const config = {
+    ...(receipts === undefined ? {} : { receipts }),
+    receiptsQuietMs,
+    ...(receiptsBatchMax === undefined ? {} : { receiptsBatchMax }),
+  }
+  apply(built.ctx, config)
   return { caller, target, ...built }
 }
 

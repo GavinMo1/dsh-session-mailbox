@@ -29,6 +29,13 @@ export const Config = z.object({
   receipts: z
     .union([z.const('idle-only'), z.const('all'), z.const('off')])
     .default('idle-only'),
+  // How long receipts wait for company before going out together. Several
+  // dispatches finishing within half a minute used to wake the caller once each;
+  // `0` restores exactly that (one message per receipt, no waiting).
+  receiptsQuietMs: z.natural().default(30000),
+  // Flush as soon as this many receipts are queued, without waiting out the
+  // quiet window. `1` is the same as `receiptsQuietMs: 0`.
+  receiptsBatchMax: z.natural().default(3),
 })
 
 /** The receipt modes, in the one place both the config and the listener read. */
@@ -75,6 +82,14 @@ export function apply(ctx, config = {}) {
   // union already rejects a typo at load time; this guard covers a config written
   // by an older or newer copy of this plugin.
   const receiptMode = RECEIPT_MODES.includes(config.receipts) ? config.receipts : 'idle-only'
+  // Both numbers are read once, with the same fail-soft rule: a config written by
+  // another version must not take the eight tools down over a receipt setting.
+  const receiptsQuietMs = Number.isFinite(config.receiptsQuietMs) && config.receiptsQuietMs >= 0
+    ? Math.floor(config.receiptsQuietMs)
+    : 30000
+  const receiptsBatchMax = Number.isFinite(config.receiptsBatchMax) && config.receiptsBatchMax >= 1
+    ? Math.floor(config.receiptsBatchMax)
+    : 3
 
   const topLevel = () => ctx.agents.list().filter((a) => a.session.header.origin !== 'subagent')
 
@@ -1430,51 +1445,181 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Send one receipt for one ticket. Returns true when the host took it.
+   * One receipt's facts, read at the moment the target went quiet.
    *
-   * Two deliberate differences from `notifyCaller`'s message:
-   *   * the text is NOT wrapped in `pure.messageText`: that prefix is how a peer
-   *     message announces itself, and a receipt is not a peer message.
-   *   * the source is `session-receipt` with `form: 'notice'`, which is neither a
-   *     human's input (`user`) nor a relayed peer message (`agent-message`), so
-   *     every consumer can tell the three apart without reading the text.
+   * Read HERE rather than at flush time on purpose: `用时` must describe the
+   * dispatch-to-quiet interval, not how long the notice then sat in the queue,
+   * and the quoted last line must be what the target ended on — a later turn by
+   * the same target would otherwise rewrite it.
    */
-  const sendReceipt = async (ticket, { close }) => {
-    const caller = ctx.agents.get(ticket.callerId)
-    // A caller this process does not hold cannot be woken politely, and waking it
-    // for a status note would be exactly the noise this feature exists to avoid.
-    if (caller === undefined || caller === null) return false
+  const receiptItem = (ticket) => {
     const target = ctx.agents.get(ticket.targetId)
-    const text = receiptsLib.receiptText({
-      name: ticket.name,
+    return {
+      callerId: ticket.callerId,
       id: ticket.targetId,
-      elapsedMs: Date.now() - ticket.at,
+      name: ticket.name,
+      elapsedMs: Math.max(0, Date.now() - ticket.at),
       line: target === undefined || target === null ? '' : lastAnswerLine(target.session),
       replied: repliedSince(ticket.callerId, ticket.targetId, ticket.at),
-    })
-    const message = createUserMessage({
-      content: [{ type: 'text', text }],
-      source: receiptsLib.receiptSource({
-        targetId: ticket.targetId,
-        dispatchedAt: ticket.at,
-        summary: text,
-      }),
-    })
-    const delivered = await deliverNotice(caller, message)
-    if (!delivered) return false
-    if (close === true) {
-      // Decided after the fact, and only after delivery: the ticket is closed
-      // because a receipt actually went out, not because one was attempted.
-      try {
-        recordReceiptSent({ callerId: ticket.callerId, targetId: ticket.targetId })
-      } catch {
-        /* the receipt is sent; a stale ticket costs a second one after a restart */
-      }
+      dispatchedAt: ticket.at,
+      close: false,
     }
-    return true
   }
 
-  /** Re-check the quiet state after IDLE_SETTLE_MS, then answer. */
+  // ---- receipt batching ------------------------------------------------------
+  //
+  // ONE RECEIPT PER DISPATCH IS NOT THE SAME AS ONE MESSAGE PER RECEIPT. Four
+  // dispatches finishing inside a minute used to mean four wakes, and two of them
+  // said nothing but "done". The queue below holds each caller's receipts for
+  // `receiptsQuietMs` and sends them as one message.
+  //
+  // WHY NOT `agent.inject` — the host DOES have a channel that queues model-facing
+  // context "without waking the driver" (dsh-agent/src/runtime-types.ts, on
+  // AgentRuntime.inject). That is exactly the no-wake delivery this feature wants,
+  // and it was checked before choosing batching. Its own contract is why it is not
+  // used: pending injected context "may miss a request whose pre-step already
+  // claimed its batch", and "cancellation or disposal may discard pending
+  // context". A receipt that can be dropped without a trace breaks the one
+  // invariant receipts exist for — nothing silently lost — so delivery stays on
+  // `followup` + flush, where a ticket stays OPEN until the message really went.
+  //
+  // NOTHING IS DROPPED. The queue is memory-only, but a ticket closes only after
+  // its batch was delivered, so a process that dies mid-window leaves its tickets
+  // open on disk and the next idle of that target reports them again. Failures
+  // keep the items in the queue and warn with the count; plugin disposal reports
+  // whatever is still unshed.
+  /** callerId -> { items, timer }. One entry per recipient, so batching never
+   *  mixes two callers' receipts into one message. */
+  const pendingReceipts = new Map()
+  /** Callers whose flush is in flight, so two triggers cannot send one batch twice. */
+  const flushing = new Set()
+
+  const warn = (message) => {
+    try {
+      ctx.logger?.warn?.(message)
+    } catch {
+      /* logging must never be the reason a receipt is lost */
+    }
+  }
+
+  const clearBatchTimer = (entry) => {
+    if (entry.timer === undefined) return
+    clearTimeout(entry.timer)
+    entry.timer = undefined
+  }
+
+  /**
+   * Send everything queued for one caller as one message.
+   * @returns true when the batch left the process (or nothing was queued).
+   */
+  const flushReceipts = async (callerId) => {
+    if (flushing.has(callerId)) return false
+    const entry = pendingReceipts.get(callerId)
+    if (entry === undefined) return true
+    clearBatchTimer(entry)
+    const items = entry.items.splice(0, entry.items.length)
+    if (items.length === 0) {
+      pendingReceipts.delete(callerId)
+      return true
+    }
+    flushing.add(callerId)
+    let delivered = false
+    try {
+      const caller = ctx.agents.get(callerId)
+      if (caller === undefined || caller === null) {
+        // Waking a session this process does not hold is out of scope, and
+        // silently dropping the batch is not an option: put it back and say so.
+        entry.items.unshift(...items)
+        warn(`session-mailbox: ${items.length} receipt(s) for ${callerId} are undeliverable — that session is not live in this process; they stay queued and their tickets stay open`)
+        return false
+      }
+      const text = receiptsLib.receiptBatchText(items)
+      const newest = items[items.length - 1]
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: receiptsLib.receiptSource({
+          targetId: newest.id,
+          dispatchedAt: newest.dispatchedAt,
+          summary: text,
+        }),
+      })
+      delivered = await deliverNotice(caller, message)
+      if (!delivered) {
+        entry.items.unshift(...items)
+        warn(`session-mailbox: ${items.length} receipt(s) for ${callerId} were not delivered; they stay queued and their tickets stay open`)
+        return false
+      }
+      // Decided after the fact, and only after delivery: a ticket closes because
+      // a receipt actually went out, not because one was attempted.
+      for (const item of items) {
+        if (item.close !== true) continue
+        try {
+          recordReceiptSent({ callerId: item.callerId, targetId: item.id })
+        } catch {
+          /* the receipt is sent; a stale ticket costs a second one after a restart */
+        }
+      }
+      return true
+    } finally {
+      flushing.delete(callerId)
+      if (entry.items.length === 0) {
+        if (pendingReceipts.get(callerId) === entry) pendingReceipts.delete(callerId)
+      } else if (delivered) {
+        //Items arrived while this batch was in flight: they get their own window
+        // rather than riding on the message that has already gone.
+        scheduleFlush(callerId)      }
+    }
+  }
+
+  /** (Re)start the quiet window for one caller. */
+  const scheduleFlush = (callerId) => {
+    const entry = pendingReceipts.get(callerId)
+    if (entry === undefined) return
+    clearBatchTimer(entry)
+    if (receiptsQuietMs <= 0) {
+      void flushReceipts(callerId).catch(() => {})
+      return
+    }
+    const timer = setTimeout(() => {
+      entry.timer = undefined
+      void flushReceipts(callerId).catch(() => {})
+    }, receiptsQuietMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    entry.timer = timer
+  }
+
+  /**
+   * Queue one receipt. `close` records the ticket as answered once the batch
+   * that carries it has actually been delivered.
+   */
+  const enqueueReceipt = (ticket, options = {}) => {
+    const entry = pendingReceipts.get(ticket.callerId) ?? { items: [], timer: undefined }
+    pendingReceipts.set(ticket.callerId, entry)
+    entry.items.push({ ...receiptItem(ticket), close: options.close === true })
+    if (entry.items.length >= receiptsBatchMax || receiptsQuietMs <= 0) {
+      clearBatchTimer(entry)
+      void flushReceipts(ticket.callerId).catch(() => {})
+      return
+    }
+    scheduleFlush(ticket.callerId)
+  }
+
+  // Whatever is still queued when the plugin is disposed is named, not swallowed.
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      try {
+        for (const [callerId, entry] of pendingReceipts) {
+          if (entry.items.length === 0) continue
+          warn(`session-mailbox: ${entry.items.length} receipt(s) for ${callerId} were never delivered (plugin disposed); their tickets stay open and a later idle reports them again`)
+        }
+        pendingReceipts.clear()
+      } catch {
+        /* disposal must never throw */
+      }
+    })
+  }
+
+  /** Re-check the quiet state after IDLE_SETTLE_MS, then queue the receipt. */
   const settleIdle = async (agent, ticket) => {
     try {
       // Re-read from disk: another process may have answered this ticket already.
@@ -1491,7 +1636,7 @@ export function apply(ctx, config = {}) {
         }
         return
       }
-      await sendReceipt(fresh, { close: true })
+      enqueueReceipt(fresh, { close: true })
     } catch {
       /* a receipt that cannot be produced must not disturb the target's idle */
     }
@@ -1559,7 +1704,7 @@ export function apply(ctx, config = {}) {
           const marker = `${receiptsLib.ticketKey(ticket.callerId, ticket.targetId)}:${String(event.turn ?? event.reason ?? '')}`
           if (seen.has(marker)) continue
           seen.add(marker)
-          void sendReceipt(ticket, { close: false }).catch(() => {})
+          enqueueReceipt(ticket, { close: false })
         }
       } catch {
         /* observing must never disturb the session that emitted */

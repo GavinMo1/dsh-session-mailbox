@@ -163,3 +163,29 @@ test('sanitize-and-prune', () => {
   assert.deepEqual(Object.keys(kept).sort(), ['c1|t7', 'c1|t8', 'c1|t9'], 'the most recent are kept')
   console.log('  dropped=' + dropped + ' kept=' + Object.keys(kept).length)
 })
+
+test('batch-text', () => {
+  console.log('CASE batch-text')
+  const item = (id, name, line) => ({ id, name, elapsedMs: 58_000, line, replied: false })
+  const one = receipts.receiptBatchText([item('session-a', 'alpha', '收到，收工。')])
+  // One receipt is not a batch: the single-line format is unchanged.
+  assert.equal(one, receipts.receiptText({ id: 'session-a', name: 'alpha', elapsedMs: 58_000, line: '收到，收工。', replied: false }))
+  assert.ok(one.startsWith('回执：alpha (session-a)'))
+
+  const many = receipts.receiptBatchText([
+    item('session-a', 'alpha', '收到，收工。'),
+    { id: 'session-b', elapsedMs: 2_000, line: '', replied: true },
+  ])
+  const lines = many.split('\n')
+  assert.equal(lines[0], '回执汇总（2 条）')
+  assert.equal(lines[1], '')
+  assert.match(lines[2], /^- alpha \(session-a\) · 已结束这一轮 · 用时 58 秒 · 末行「收到，收工。」 · 期间未回信$/)
+  // No label: the bare id, and a turn with no text says so.
+  assert.match(lines[3], /^- session-b · 已结束这一轮 · 用时 2 秒 · 本轮没有文本产出 · 期间已回信$/)
+  assert.equal(lines[4], '')
+  assert.equal(lines[5], '单向通知，不必回应。')
+  assert.equal(lines.length, 6)
+
+  assert.equal(receipts.receiptBatchText([]), '')
+  console.log('  single = one line; two = header + 2 bullets + closing notice')
+})

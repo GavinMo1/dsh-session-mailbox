@@ -157,6 +157,8 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 allow: []          # 省略 = 全部放行；[] = 全拒；[<session id>, ...] = 白名单
 maxBytes: 65536    # 单条消息 UTF-8 字节上限
 receipts: idle-only  # idle-only（默认）/ all / off，见下
+receiptsQuietMs: 30000   # 回执暂存窗口：静默这么久没有新回执就成批投出；0 = 逐条立即投
+receiptsBatchMax: 3      # 攒够这么多条立刻投，不等窗口
 ```
 
 `allow` 同时管**投递**、**改名**与**压缩**（后两者至少和发消息一样强）。它只按会话 id 匹配：已经装载的会话按解析出的 id 判定，冷会话按你传进来的那个完整 id 判定，所以给冷会话白名单时必须写完整 id。
@@ -165,11 +167,36 @@ receipts: idle-only  # idle-only（默认）/ all / off，见下
 
 | 值 | 行为 |
 |---|---|
-| `idle-only`（默认） | 目标静下来（`status` 转 `idle` 且 `inbox.hasPending` 为假，500ms 后复核一次）时发**一条**回执，然后销票。 |
-| `all` | 目标每次 `turn/end` 都发一条；票据在它静下来时才销，静下来的那一次不再发。长任务会很吵。 |
+| `idle-only`（默认） | 目标静下来（`status` 转 `idle` 且 `inbox.hasPending` 为假，500ms 后复核一次）时为它攒**一条**回执，然后销票。 |
+| `all` | 目标每次 `turn/end` 都攒一条；票据在它静下来时才销，静下来的那一次不再攒。长任务会很吵。 |
 | `off` | 不注册任何监听、不记票据；`list_sessions` 不会出现 `reply: 'done'`。 |
 
 写错的值按 `idle-only` 处理（不在加载期抛错，插件照常起来）。
+
+### 回执暂存（`receiptsQuietMs` / `receiptsBatchMax`）
+
+**一条 dispatch 一条回执**这件事不变；变的是它们**怎么到**。攒下来的回执按收件会话分别排队，满足任一条件就投出：
+
+- 队列静默了 `receiptsQuietMs`（默认 30000ms）——每来一条回执**重新计时**，所以「窗口」是「这段时间内没有新回执」；
+- 队列攒到 `receiptsBatchMax`（默认 3）条——立刻投，不等窗口；
+- `receiptsQuietMs: 0`——每来一条立刻投，就是 0.16 之前的行为（要实时就设它）。
+
+投出的形状：**单条**保持原来的单行格式不变；**两条以上**合成一条：
+
+```
+回执汇总（3 条）
+
+- alpha (session-…) · 已结束这一轮 · 用时 58 秒 · 末行「收到，收工。」 · 期间未回信
+- beta (session-…) · 已结束这一轮 · 用时 1 分 2 秒 · 本轮没有文本产出 · 期间未回信
+
+单向通知，不必回应。
+```
+
+`source` 仍是 `{ kind: 'session-receipt', form: 'notice', summary, senderSessionId, dispatchedAt }`；合并时 `senderSessionId` / `dispatchedAt` 取这一批里**最后**那条回执的（也就是最新的那次派发）。
+
+**为什么不用宿主的「不唤醒」通道**：`AgentRuntime.inject`（`dsh-agent/src/runtime-types.ts`）确实能把上下文排进下一步而**不唤醒**驱动，正是「下个自然回合随带」那个理想态。但它的契约写着待注入的上下文「may miss a request whose pre-step already claimed its batch」「cancellation or disposal may discard pending context」——能被静默丢弃，与「回执不许丢」直接冲突。所以投递仍走 `followup` + flush（送达才算数），改用**攒批**把唤醒次数降下来。
+
+**不丢**：队列只在内存里，但票据只在**真的投出去之后**才销，所以进程在窗口中途退出时，那些票据留在磁盘上仍是 `open`，目标下一次静下来会重新报。投递失败（收件会话不在本进程 / `followup` 抛错）时这一批留在队列里并打一条带条数的警告；插件被卸载时同理，把还在队列里的条数逐会话报出来。
 
 ## 插件往模型里写了什么
 

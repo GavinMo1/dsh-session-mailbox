@@ -116,7 +116,19 @@ Agent a1b2c3d4 sent a message:
 ```
 
 - **什么时候发**：目标那一个回合真的跑完、收件箱也空了（没有排队的唤醒输入）—— 也就是它**静下来**的那一刻，只发一次。它一个任务干十轮，你收到一条，不是十条。
-- **不重不漏**：每次投递成功记一张票据（`caller → target`，落盘在 `receipts.json`），回执送出去了才销票。所以重启不会重发；票据本来就丢了，也不会假装发过。同一个目标再派一次会重开一张新票据。
+- **几条一起到就合成一条**：回执先在你名下暂存，静默 `receiptsQuietMs`（默认 30 秒）没有新回执、或者攒够 `receiptsBatchMax`（默认 3）条，才作为**一条**消息投出。四个任务同一分钟收工，你醒一次，不是四次：
+
+  ```
+  回执汇总（2 条）
+
+  - alpha (a1b2c3d4) · 已结束这一轮 · 用时 58 秒 · 末行「收到，收工。」 · 期间未回信
+  - beta (e5f6a7b8) · 已结束这一轮 · 用时 1 分 2 秒 · 本轮没有文本产出 · 期间未回信
+
+  单向通知，不必回应。
+  ```
+
+  只有一条时**不加汇总抬头**，还是原来的单行格式。要逐条实时到达就设 `receiptsQuietMs: 0`（等于 0.16 的行为）。合成不改变「一条 dispatch 一条回执」，也不改变「单向、不必回应」。
+- **不重不漏**：每次投递成功记一张票据（`caller → target`，落盘在 `receipts.json`），回执送出去了才销票。所以重启不会重发；票据本来就丢了，也不会假装发过。同一个目标再派一次会重开一张新票据。暂存队列在内存里，但**投出去才销票**，所以进程在窗口中途退出时那些票据会留到目标下次静下来再报，不会静默消失；投递失败会打一条带条数的警告。
 - **来源可分辨**：这条消息的 `source` 是 `{ kind: 'session-receipt', form: 'notice', summary, senderSessionId, dispatchedAt }`，和人工输入（`user`）、和 peer 的来信（`agent-message` / `relay`）都不是一回事。**回执是单向通知，收到不需要回应。**
 - **它自己不产生流量**：回执走 `followup`（不切进你正在进行的步骤），而且插件只在「派发」这条路径上记票据 —— 回执不是派发，所以不会引出第二条回执。
 - **`list_sessions` 多一态**：目标那轮结束了却没回信，行尾是 `· 已完工（3 分钟前）未回信`（`reply: 'done'`），和「还没回」的 `awaiting` 分开。
@@ -155,6 +167,8 @@ Agent a1b2c3d4 sent a message:
 - **只在同一个 Host 进程内。** 桌面端和 web/qqbot 是不同进程，各有自己的一套会话与记录。
 - **回执是「进程内观察」，不是收据。** 目标的 Agent 不在本进程（桌面端与 web/qqbot 各是各的进程），它那一轮结束本进程看不到，回执不会来；DSH 重启时还开着的票据不会补发，只是留在 `receipts.json` 里。
 - **维护期也算 idle。** 宿主在压缩（`maintenance`）时 `status` 也报 `idle`，这时可能提前发一条回执 —— 那一轮之后对方还会继续干，别把回执当成「彻底完事」。
+- **回执的暂存队列只在内存里。** 票据是落盘的（投出去才销），所以进程退出不会让回执「无声消失」—— 那些票据留到目标下次静下来重新报；但**已经攒在队列里、还没投出的那几条**跟着进程一起没了，退出时会打一条带条数的警告。
+- **合并的条数上限是 `receiptsBatchMax`，但清单本身不截断**：一个窗口内攒到 3 条就立即投，所以正常情况不会很长；把 `receiptsBatchMax` 调很大又让 `receiptsQuietMs` 也很长时，才可能收到一屏长度的汇总。
 - **`receipts: 'off'` 时不记票据，也就不会出现 `reply: 'done'`**（`all` / `idle-only` 都有）。
 - **子代理不能用这些工具**：它们在 `execute` 期被明确拒绝，该用 `send_message` / `list_agents`。
 
@@ -166,7 +180,7 @@ Agent a1b2c3d4 sent a message:
 
 ## 更多
 
-- 工具参数、返回值、报错、配置（`allow` / `maxBytes` / `receipts`）与兼容性：[docs/reference.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/reference.md)
+- 工具参数、返回值、报错、配置（`allow` / `maxBytes` / `receipts` / `receiptsQuietMs` / `receiptsBatchMax`）与兼容性：[docs/reference.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/reference.md)
 - 消息怎么落到对方那儿、界面为什么是那个样子、`peers.json` 与 `receipts.json` 在哪、回执挑的是哪个信号、压缩通知的四种结局：[docs/mechanism.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/mechanism.md)
 - 已知边界全表：[docs/boundaries.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/boundaries.md)
 - 升级 DSH 之后的兼容性自检：[AGENTS.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/AGENTS.md)（`node scripts/compat-check.mjs`，非 0 退出就先别升级）
