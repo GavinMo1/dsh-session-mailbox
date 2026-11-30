@@ -926,10 +926,11 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'create_session',
-    description: 'Create one new top-level session, optionally inside a workspace you name by its directory path and optionally with a first message so it starts working immediately. The new session joins that workspace, so it shows up in the sidebar and your user can open it. Without `path` the session lands in YOUR workspace. It never creates directories and never deletes anything. Subagents cannot call it.',
+    description: 'Create one new top-level session, optionally inside a workspace you name by its directory path and optionally with a first message so it starts working immediately. The new session joins that workspace, so it shows up in the sidebar and your user can open it. Without `path` the session lands in YOUR workspace. `cwd` moves the new session into a different working directory after it exists, without changing which workspace it belongs to. It never creates directories and never deletes anything. Subagents cannot call it.',
     parameters: {
       path: { type: 'string', description: 'Existing directory to put the new session in. Omit to use your own workspace. Must be absolute; the directory must already exist.' },
-      prompt: { type: 'string', description: 'Optional first message, sent so the new session begins a turn. Whitespace-only counts as no message (and then no model call happens).' },
+      cwd: { type: 'string', description: 'Optional working directory the new session is moved into right after it is created — the same thing as the new session running `working_directory cd`. It does NOT change which workspace the session belongs to (the sidebar group always follows `path`), and the session header is not modified. Absolute, or relative to YOUR working directory. Must be an existing directory; a bad `cwd` creates no session at all. When it equals `path` nothing is switched.' },
+      prompt: { type: 'string', description: 'Optional first message, sent so the new session begins a turn. Whitespace-only counts as no message (and then no model call happens). Delivered after `cwd` has been applied.' },
     },
     output: {
       schema: {
@@ -942,6 +943,8 @@ export function apply(ctx, config = {}) {
           workspacePath: { type: 'string', required: true },
           workspaceCreated: { type: 'boolean', required: true },
           prompt: { type: 'string', required: true, enum: ['queued', 'none'] },
+          workingDirectory: { type: 'string', required: true },
+          cwdShifted: { type: 'boolean' },
         },
       },
       render: (_args, v) => [{
@@ -949,6 +952,7 @@ export function apply(ctx, config = {}) {
         text: [
           'session id: ' + v.sessionId,
           'workspace: ' + v.workspaceTitle + ' (' + v.workspacePath + ') [' + (v.workspaceCreated ? 'created' : 'reused') + '] (id: ' + v.workspaceId + ')',
+          ...(v.cwdShifted === true ? ['working dir: ' + v.workingDirectory + ' (cd applied after creation)'] : []),
           'prompt: ' + v.prompt,
         ].join('\n'),
       }],
@@ -999,6 +1003,34 @@ export function apply(ctx, config = {}) {
         if (!stat.isDirectory()) throw new Error(`not a directory: ${path}`)
       }
 
+      // `cwd` is where the new session WORKS; `path` is where it BELONGS. Two
+      // different things on purpose: the workspace (and therefore the sidebar
+      // group) is always decided by `path`, and `cwd` is the directory the
+      // session is moved into right after it exists — the same operation the
+      // user would perform by hand with `working_directory cd`.
+      //
+      // The header is not touched. `SessionHeader.cwd` is immutable and attach
+      // validates `canonical(header.cwd) === workspace.path`; the effective
+      // directory is owned by the working-directory service, which records a
+      // durable `working-directory/change` event.
+      const hasCwd = args.cwd !== undefined && args.cwd !== null
+      let cwdPath
+      if (hasCwd) {
+        const resolvedCwd = createLib.cwdArgument(args.cwd, exec.agent.session.header.cwd)
+        if (resolvedCwd.ok !== true) throw new Error('empty cwd: pass an existing directory, or omit it')
+        let cwdStat
+        try {
+          cwdStat = statSync(resolvedCwd.path)
+        } catch (error) {
+          if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+            throw new Error(`bad cwd (no such directory): ${resolvedCwd.path}`)
+          }
+          throw new Error(`cannot read cwd (${error?.code ?? 'unknown'}): ${resolvedCwd.path}`)
+        }
+        if (!cwdStat.isDirectory()) throw new Error(`cwd is not a directory: ${resolvedCwd.path}`)
+        cwdPath = resolvedCwd.path
+      }
+
       const registry = ctx.get('workspaceRegistry')
       const before = new Set(registry.list().map((w) => String(w.id)))
 
@@ -1032,6 +1064,20 @@ export function apply(ctx, config = {}) {
 
       const created = createLib.createdFromDiff(before, entity.id)
       const sessionIdsBefore = (entity.sessionIds ?? []).map(String)
+
+      // The directory the new session would start in. Known before the session
+      // exists, so a deployment that cannot change it is refused HERE — with no
+      // session created — rather than producing a session in the wrong place.
+      const plannedDirectory = String(entity.path)
+      const needsShift = cwdPath !== undefined && !createLib.samePath(cwdPath, plannedDirectory)
+      const workingDirectoryService = needsShift ? ctx.get('workingDirectory') : undefined
+      if (needsShift && (workingDirectoryService === undefined || typeof workingDirectoryService.set !== 'function')) {
+        throw new Error(
+          'cannot switch a working directory: this deployment mounts no workingDirectory service'
+          + ' (the `dsh-working-directory` row is missing); refusing rather than silently creating the session in '
+          + plannedDirectory + ' instead of ' + cwdPath + ' (no session was created)',
+        )
+      }
 
       const controller = ctx.get('sessionController')
       if (controller === undefined) {
@@ -1072,6 +1118,38 @@ export function apply(ctx, config = {}) {
       // session that was already in the account. It only happens when a
       // `sessionId` is named, which this tool never does, so it stays a note.
 
+      // Shift the working directory BEFORE the first prompt: a first command
+      // must not run in the wrong directory. A failure here does not pretend to
+      // be a creation failure — the session exists, and the sentence says so.
+      let workingDirectory = plannedDirectory
+      let cwdShifted = false
+      if (needsShift) {
+        let agent = ctx.agents.get(sessionId)
+        if (agent === undefined) {
+          // The controller just created it, so it is live; the fallback only
+          // covers a Host that publishes it on first resolve instead.
+          const woken = await wakeAgent(sessionId)
+          if (woken.ok === true) agent = woken.agent
+          else {
+            throw new Error(
+              'session ' + sessionId + ' was created in workspace ' + entity.id + ' (' + plannedDirectory
+              + '), but its working directory was NOT switched to ' + cwdPath
+              + ': the new session could not be resolved in this process (' + woken.reason + ')',
+            )
+          }
+        }
+        try {
+          workingDirectory = await workingDirectoryService.set(agent, cwdPath, exec.signal)
+          cwdShifted = true
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error)
+          throw new Error(
+            'session ' + sessionId + ' was created in workspace ' + entity.id + ' (' + plannedDirectory
+            + '), but its working directory was NOT switched to ' + cwdPath + ': ' + reason,
+          )
+        }
+      }
+
       const content = createLib.promptContent(args.prompt)
       let promptState = 'none'
       if (content !== undefined) {
@@ -1100,6 +1178,12 @@ export function apply(ctx, config = {}) {
         workspacePath: String(entity.path),
         workspaceCreated: created,
         prompt: promptState,
+        // The directory the new session actually works in. Equals
+        // `workspacePath` when no `cwd` was given.
+        workingDirectory: String(workingDirectory),
+        // Only claimed when a switch really happened: `cwd` equal to `path`
+        // produces no event and does not set this key.
+        ...(cwdShifted ? { cwdShifted: true } : {}),
       }
     },
   }))

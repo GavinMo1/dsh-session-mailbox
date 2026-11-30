@@ -114,14 +114,21 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 
 冷会话只能按完整 id 寻址，而它的 id 通常就是从这里拿的（展开行打了 `session: <id>`，不带标题）。
 
-### `create_session({ path?, prompt? })`
+### `create_session({ path?, cwd?, prompt? })`
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `path` | string，可选 | 新会话所在的目录。必须是已存在的绝对路径；省略则落在**你自己**的工作区里。 |
-| `prompt` | string，可选 | 第一条消息。给了就立刻跑一轮；只有空白等于没给（那次不会调用模型）。它走 `sessionController.prompt`，是一条**普通用户消息**——没有 `Agent … sent a message:` 抬头，来源也不是 `agent-message`。 |
+| `path` | string，可选 | 新会话所在的目录。必须是已存在的绝对路径；省略则落在**你自己**的工作区里。它决定两件事：会话**归属哪个工作区**（也就是侧栏分组），以及它 header 里的初始目录。 |
+| `cwd` | string，可选 | 会话**建好之后立刻切过去**的工作目录，等价于新会话自己跑一次 `working_directory cd`。绝对路径直接用，相对路径按**调用方**的 cwd 解析。必须是已存在的目录；不合法就直接报错、**不建任何会话**。它**不改变归属**：侧栏分组永远看 `path`。 |
+| `prompt` | string，可选 | 第一条消息。给了就立刻跑一轮；只有空白等于没给（那次不会调用模型）。它走 `sessionController.prompt`，是一条**普通用户消息**——没有 `Agent … sent a message:` 抬头，来源也不是 `agent-message`。它在 `cwd` 生效**之后**才投递。 |
 
-返回 `{ sessionId, workspaceId, workspaceTitle, workspacePath, workspaceCreated, prompt }`。
+`path` 与 `cwd` 的分工是刻意的：**`path` 决定归属与初始目录，`cwd` 只是建好后的起点切换**。想在仓的工作区里建会话、让它在某个 worktree 里干活，就用 `create_session({ path: "<仓>", cwd: "<worktree>", prompt: "…" })`——会话待在你侧栏里那个仓的分组下，第一条命令就跑在 worktree 里。
+
+机制上 `SessionHeader.cwd` 是不可变的（attach 时校验它等于工作区路径），所以插件**不改 header**，而是走工作目录服务：切成功会在会话日志里落一条 `working-directory/change` 事件，宿主随后把「Current working directory」注入模型上下文。`cwd` 与 `path` 是同一个目录时不产生任何切换事件。
+
+返回 `{ sessionId, workspaceId, workspaceTitle, workspacePath, workspaceCreated, prompt, workingDirectory, cwdShifted? }`。`workingDirectory` 是最终有效目录（没给 `cwd` 时等于 `workspacePath`）；`cwdShifted: true` 只在真切过目录时出现。
+
+会拒绝的情况：`path` 不存在 / 不是目录 / 不是绝对路径；`cwd` 是空串 / 不存在 / 不是目录（这几种都不会建会话）；本部署没挂 `workingDirectory` 服务而 `cwd` 又确实需要切换（同样不建会话）；切换本身失败——这时错误写清「会话已建在 `<path>`，工作目录**未**切换到 `<cwd>`」，不假装成功。
 
 不会创建目录、不会删除任何东西。`path` 指向已登记的工作区时复用它（`workspaceCreated: false`）。子代理不能调用。建完会回读工作区账目确认会话真的挂上了，否则报 `session not accounted`。
 

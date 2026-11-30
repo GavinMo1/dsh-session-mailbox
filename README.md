@@ -67,7 +67,7 @@ send_session_message({ agent: "ba4330b6", message_file: "dev/report.md" })
 | `rename_session({ agent, title })` | 给另一个会话换标题。新标题是「用户来源」的，会**钉住**它，之后的自动标题生成不再覆盖。 |
 | `compact_session({ agent })` | 让对方跑宿主自己的 `/compact`。**发起就返回** `{ status: 'started', … }`，压缩在后台跑，压完把前后 token 当一条消息送回给你。 |
 | `list_workspaces({ workspace? })` | 每行 `<id> \| <title> \| <path> \| sessions: <n>`；给 `workspace` 就展开它的 `session: <id>` 行。冷会话的 id 通常是从这里拿的。 |
-| `create_session({ path?, prompt? })` | 新建一个 top-level 会话并挂到工作区里（所以侧栏可见）；给 `prompt` 就立刻让它开始跑一轮。 |
+| `create_session({ path?, cwd?, prompt? })` | 新建一个 top-level 会话并挂到工作区里（所以侧栏可见）；给 `prompt` 就立刻让它开始跑一轮。`path` 决定归属（侧栏分组）与初始目录，`cwd` 只是建好之后切过去的起点目录——想在仓的工作区分组里建一个**在 worktree 里干活**的会话就用它。 |
 | `archive_sessions({ sessionIds, stop? })` | 按 id 归档：离开侧栏，**转录仍在磁盘上**，可恢复。 |
 | `delete_workspaces({ workspaceIds, force? })` | 按 id 删**工作区登记**：目录和所有会话日志都留在磁盘上。 |
 
@@ -78,6 +78,19 @@ send_session_message({ agent: "ba4330b6", message_file: "dev/report.md" })
 五种写法，按顺序匹配：短名 → 完整 id → **完整标题** → id 后缀 → 标题子串。命中多个一律报 `ambiguous` 并列出候选，**不猜**。所以「发给那个叫『市场条目改短』的会话」是合法调用，你不需要先查 id。
 
 本进程没装载的会话（冷会话）只能按完整 id 命中，但它收得到消息：给完整 id，插件会把它从磁盘装载起来再投递。
+
+### 建会话：`path` 管归属，`cwd` 管起点
+
+同一个仓的活散成好几个侧栏组，通常是因为「想在某个 worktree 里干活」就去 `create_session({ path: "<worktree>" })`——那会新建一个工作区，于是侧栏多出一组。现在把两件事分开：
+
+```
+create_session({ path: "D:/work/my-repo", cwd: "D:/work/my-repo/.worktrees/fix-123", prompt: "先看 AGENTS.md，然后修 123" })
+```
+
+- 会话**归属** `D:/work/my-repo` 那个工作区——侧栏分组不变；
+- 会话建好后立刻切到 worktree，第一条消息在切完之后才投递，所以它第一条命令就落在 worktree 里。
+
+`cwd` 不给就是今天的行为，一个字都不差。`cwd` 不存在 / 是文件 / 空串，直接报错且**不建任何会话**；切换本身失败时，错误会明说「会话已建在 `<path>`，工作目录**未**切换到 `<cwd>`」，不假装成功。返回值里 `workingDirectory` 是最终有效目录，真切过才多一个 `cwdShifted: true`。
 
 ## 对方收到的是什么
 
