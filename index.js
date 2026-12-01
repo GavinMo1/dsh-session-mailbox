@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
-import { statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
+import { installDeferredReceipts, supportsDeferredReceipts } from './lib/deferred-receipts.js'
 import { isAbsolute, join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import * as pure from './lib/pure.js'
@@ -1473,26 +1474,30 @@ export function apply(ctx, config = {}) {
   // said nothing but "done". The queue below holds each caller's receipts for
   // `receiptsQuietMs` and sends them as one message.
   //
-  // WHY NOT `agent.inject` — the host DOES have a channel that queues model-facing
-  // context "without waking the driver" (dsh-agent/src/runtime-types.ts, on
-  // AgentRuntime.inject). That is exactly the no-wake delivery this feature wants,
-  // and it was checked before choosing batching. Its own contract is why it is not
-  // used: pending injected context "may miss a request whose pre-step already
-  // claimed its batch", and "cancellation or disposal may discard pending
-  // context". A receipt that can be dropped without a trace breaks the one
-  // invariant receipts exist for — nothing silently lost — so delivery stays on
-  // `followup` + flush, where a ticket stays OPEN until the message really went.
-  //
-  // NOTHING IS DROPPED. The queue is memory-only, but a ticket closes only after
-  // its batch was delivered, so a process that dies mid-window leaves its tickets
-  // open on disk and the next idle of that target reports them again. Failures
-  // keep the items in the queue and warn with the count; plugin disposal reports
-  // whatever is still unshed.
+  // Compatible loops transfer each batch to an in-memory queue until the
+  // next human-triggered first step. Do not use inject(): next-step input
+  // can extend a business turn already in progress. Unsupported loops use
+  // followup as before. Deferred, unconsumed batches do not survive unload.
   /** callerId -> { items, timer }. One entry per recipient, so batching never
    *  mixes two callers' receipts into one message. */
   const pendingReceipts = new Map()
   /** Callers whose flush is in flight, so two triggers cannot send one batch twice. */
   const flushing = new Set()
+  let deferReceipt
+  let warnedLegacyReceipt = false
+  const deferredDelivery = () => {
+    if (deferReceipt) return deferReceipt
+    try {
+      const loopModule = '@deepseek-ai/dsh-agent-loop'
+      if (ctx.get('agentLoop') instanceof hostRequire(loopModule).AgentLoop
+        && supportsDeferredReceipts(readFileSync(hostRequire.resolve(loopModule), 'utf8'))) {
+        deferReceipt = installDeferredReceipts(ctx)
+      }
+    } catch {
+      // Unsupported host: use the existing followup path.
+    }
+    return deferReceipt
+  }
 
   const warn = (message) => {
     try {
@@ -1543,7 +1548,17 @@ export function apply(ctx, config = {}) {
           summary: text,
         }),
       })
-      delivered = await deliverNotice(caller, message)
+      const defer = typeof message.id === 'string' ? deferredDelivery() : undefined
+      if (defer) {
+        defer(caller.session, message)
+        delivered = true
+      } else {
+        if (!warnedLegacyReceipt) {
+          warnedLegacyReceipt = true
+          warn('session-mailbox: 未识别到兼容的首步回执接口，继续使用 followup；回执可能唤起模型。')
+        }
+        delivered = await deliverNotice(caller, message)
+      }
       if (!delivered) {
         entry.items.unshift(...items)
         warn(`session-mailbox: ${items.length} receipt(s) for ${callerId} were not delivered; they stay queued and their tickets stay open`)
@@ -1659,7 +1674,6 @@ export function apply(ctx, config = {}) {
 
   const installReceipts = () => {
     if (receiptMode === 'off') return
-
     if (receiptMode === 'idle-only') {
       ctx.on('agent/status', (payload) => {
         try {

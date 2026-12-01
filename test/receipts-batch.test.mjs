@@ -185,7 +185,8 @@ test('a-gap-longer-than-the-window-delivers-twice', async () => {
     assert.match(text, /^回执：/, 'each is the single-line form')
     assert.doesNotMatch(text, /回执汇总/, 'no batch header for one item')
   }
-  console.log('  two separate single-line receipts')
+  assert.equal(h.warnings.filter((warning) => warning.includes('继续使用 followup')).length, 1)
+  console.log('  two separate single-line receipts; one compatibility warning')
 })
 
 test('a-full-queue-flushes-without-waiting-out-the-window', async () => {
