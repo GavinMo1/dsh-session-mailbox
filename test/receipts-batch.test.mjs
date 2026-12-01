@@ -159,7 +159,10 @@ test('receipts-in-one-window-become-one-message', async () => {
   assert.strictEqual(bulletCount(text), 3, 'one line per receipt')
   assert.match(text, /单向通知，不必回应/)
   for (const name of ['alpha', 'beta', 'gamma']) assert.match(text, new RegExp(name))
-  // Every ticket is closed: the batch that carried them really went out.
+  // LEGACY followup path: this ctx mounts no `agentLoop`, so the receipt goes out
+  // through `deliverNotice` and a resolved followup IS the delivery signal — the
+  // ticket closes there. The deferred main path (staged, then closed by the
+  // caller actually reading it) is covered by receipts-deferred.test.mjs.
   const table = readTicketTable()
   for (const id of [TARGET_A, TARGET_B, TARGET_C]) {
     assert.strictEqual(receiptsLib.isDone(table, CALLER_ID, id), true, 'ticket closed: ' + id)
@@ -260,6 +263,13 @@ test('an-undeliverable-batch-is-kept-and-reported', async () => {
     false,
     'the ticket stays open, so the receipt can still be produced later',
   )
+  // The same shape a REBUILT caller produces: the id in the ticket is live no
+  // more, so the receipt cannot be delivered — but the dispatch is still owed,
+  // it is not marked delivered, and nothing was staged for a session that is gone.
+  const row = readTicketTable()[`session-gone-0000-00000039|${TARGET_A}`]
+  assert.strictEqual(row.status, 'open', 'an undeliverable receipt leaves the row open')
+  assert.strictEqual(row.owed.length, 1, 'the dispatch is still on the books')
+  assert.strictEqual(row.deferredAt, undefined, 'nothing was staged')
   console.log('  warning: ' + h.warnings[0])
 })
 

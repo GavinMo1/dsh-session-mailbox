@@ -302,3 +302,35 @@ test('a-later-dispatch-reopens-the-ticket', async () => {
   assert.match(textOf(receiptsTo(caller)[1]), /^回执：/)
   console.log('  two dispatches, two receipts')
 })
+
+test('consecutive-dispatches-are-both-reported', async () => {
+  console.log('CASE consecutive-dispatches-are-both-reported')
+  const { caller, target, registered, emit } = boot()
+  // Two handovers, NEITHER answered yet: the second rewrite must not erase the
+  // first, or the caller is never told the first job finished.
+  await dispatch(registered, caller, '第一次')
+  await sleep(5)   // distinct dispatch instants: they are the receipts' identity
+  await dispatch(registered, caller, '第二次')
+  emit('agent/status', { agent: target, status: 'idle' })
+  await waitFor(() => receiptsTo(caller).length === 2, 'one receipt per dispatch')
+  await sleep(50)
+  assert.equal(receiptsTo(caller).length, 2, 'two dispatches, two receipts')
+  for (const message of receiptsTo(caller)) assert.match(textOf(message), new RegExp(TARGET_ID))
+  assert.equal(readTickets().tickets[`${CALLER_ID}|${TARGET_ID}`].status, 'done')
+  console.log('  two dispatches, one quiet moment, ' + receiptsTo(caller).length + ' receipts')
+})
+
+test('an-archived-caller-is-not-woken-and-the-ticket-says-so', async () => {
+  console.log('CASE an-archived-caller-is-not-woken-and-the-ticket-says-so')
+  const { caller, target, registered, emit, ctx } = boot()
+  ctx.workspaceRegistry.archivedSessionIds = [CALLER_ID]
+  await dispatch(registered, caller)
+  emit('agent/status', { agent: target, status: 'idle' })
+
+  const row = () => readTickets().tickets[`${CALLER_ID}|${TARGET_ID}`]
+  await waitFor(() => row()?.undelivered === 'archived', 'the archived refusal on the ticket')
+  assert.equal(receiptsTo(caller).length, 0, 'an archived session is not woken by a receipt')
+  assert.equal(row().status, 'open', 'a refused receipt does not close the ticket')
+  assert.equal(row().deferredAt, undefined, 'nothing was staged either')
+  console.log('  ticket: status=' + row().status + ' undelivered=' + row().undelivered)
+})

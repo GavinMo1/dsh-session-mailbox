@@ -9,7 +9,7 @@ import * as compactLib from './lib/compact.js'
 import * as peersLib from './lib/peers.js'
 import * as receiptsLib from './lib/receipts.js'
 import { readPeers, recordSendEdge } from './lib/peerstore.js'
-import { readTicketTable, recordDispatchTicket, recordReceiptSent } from './lib/receiptstore.js'
+import { readTicketTable, recordDispatchTicket, recordReceiptSent, recordReceiptDeferred, recordReceiptUndelivered, clearDeferredMarks } from './lib/receiptstore.js'
 import { deliverUnattributed } from './lib/deliver.js'
 import { readMessageFile, MESSAGE_FILE_MAX_BYTES } from './lib/messagefile.js'
 
@@ -1452,17 +1452,20 @@ export function apply(ctx, config = {}) {
    * dispatch-to-quiet interval, not how long the notice then sat in the queue,
    * and the quoted last line must be what the target ended on — a later turn by
    * the same target would otherwise rewrite it.
+   *
+   * `at` is the instant of ONE dispatch, not of the row: a pair can owe several
+   * receipts at once, and each describes its own handover.
    */
-  const receiptItem = (ticket) => {
+  const receiptItem = (ticket, at) => {
     const target = ctx.agents.get(ticket.targetId)
     return {
       callerId: ticket.callerId,
       id: ticket.targetId,
       name: ticket.name,
-      elapsedMs: Math.max(0, Date.now() - ticket.at),
+      elapsedMs: Math.max(0, Date.now() - at),
       line: target === undefined || target === null ? '' : lastAnswerLine(target.session),
-      replied: repliedSince(ticket.callerId, ticket.targetId, ticket.at),
-      dispatchedAt: ticket.at,
+      replied: repliedSince(ticket.callerId, ticket.targetId, at),
+      dispatchedAt: at,
       close: false,
     }
   }
@@ -1478,11 +1481,13 @@ export function apply(ctx, config = {}) {
   // next human-triggered first step. Do not use inject(): next-step input
   // can extend a business turn already in progress. Unsupported loops use
   // followup as before. Deferred, unconsumed batches do not survive unload.
-  /** callerId -> { items, timer }. One entry per recipient, so batching never
+  /** Caller ID -> { items, timer }. One entry per recipient, so batching never
    *  mixes two callers' receipts into one message. */
   const pendingReceipts = new Map()
   /** Callers whose flush is in flight, so two triggers cannot send one batch twice. */
   const flushing = new Set()
+  /** Deferred message id -> the dispatches it settles once the caller reads it. */
+  const deferredBatches = new Map()
   let deferReceipt
   let warnedLegacyReceipt = false
   const deferredDelivery = () => {
@@ -1491,7 +1496,35 @@ export function apply(ctx, config = {}) {
       const loopModule = '@deepseek-ai/dsh-agent-loop'
       if (ctx.get('agentLoop') instanceof hostRequire(loopModule).AgentLoop
         && supportsDeferredReceipts(readFileSync(hostRequire.resolve(loopModule), 'utf8'))) {
-        deferReceipt = installDeferredReceipts(ctx)
+        deferReceipt = installDeferredReceipts(ctx, {
+          // The receipt is in the caller's own log: only now is the dispatch
+          // answered. Handing the message to the queue below proves nothing.
+          onConsumed: (_session, message) => {
+            const groups = deferredBatches.get(String(message?.id))
+            if (groups === undefined) return
+            deferredBatches.delete(String(message.id))
+            for (const group of groups) {
+              try {
+                recordReceiptSent({ callerId: group.callerId, targetId: group.targetId, owed: group.owed, at: Date.now() })
+              } catch {
+                /* the receipt arrived; a stale ticket costs one more notice after a restart */
+              }
+              try {
+                // A dispatch that arrived after this batch was staged is still owed
+                // a receipt, and the target has been quiet ever since: report it now
+                // instead of waiting for an idle event that may never come again.
+                const fresh = receiptsLib.ticketOf(ticketTable(), group.callerId, group.targetId)
+                const target = ctx.agents.get(group.targetId)
+                if (fresh !== undefined && fresh.status === receiptsLib.OPEN
+                  && (fresh.owed ?? []).length > 0 && target !== undefined && target !== null) {
+                  void settleIdle(target, fresh).catch(() => {})
+                }
+              } catch {
+                /* the next idle still reports it */
+              }
+            }
+          },
+        })
       }
     } catch {
       // Unsupported host: use the existing followup path.
@@ -1527,6 +1560,42 @@ export function apply(ctx, config = {}) {
       pendingReceipts.delete(callerId)
       return true
     }
+    const done = () => {
+      if (entry.items.length === 0 && pendingReceipts.get(callerId) === entry) pendingReceipts.delete(callerId)
+    }
+    // The dispatches this batch answers, grouped per target: one caller's batch
+    // can carry receipts for several targets, and a receipt only settles the
+    // dispatches it actually describes.
+    const groups = new Map()
+    for (const item of items) {
+      if (item.close !== true) continue
+      groups.set(item.id, [...(groups.get(item.id) ?? []), item.dispatchedAt])
+    }
+    const settle = (at) => {
+      for (const [targetId, owed] of groups) {
+        try {
+          recordReceiptSent({ callerId, targetId, owed, at })
+        } catch {
+          /* the receipt went out; a stale ticket costs a second one after a restart */
+        }
+      }
+    }
+
+    if (archivedCaller(callerId)) {
+      // An archived session was put away by the user: do not wake it, do not
+      // queue for it, and say so in the ticket instead of pretending it was sent.
+      for (const [targetId] of groups) {
+        try {
+          recordReceiptUndelivered({ callerId, targetId, reason: 'archived' })
+        } catch {
+          /* the warning below still names the loss */
+        }
+      }
+      warn(`session-mailbox: ${items.length} receipt(s) for ${callerId} were NOT delivered — that session is archived; their tickets stay open and record "undelivered: archived"`)
+      done()
+      return true
+    }
+
     flushing.add(callerId)
     let delivered = false
     try {
@@ -1535,7 +1604,7 @@ export function apply(ctx, config = {}) {
         // Waking a session this process does not hold is out of scope, and
         // silently dropping the batch is not an option: put it back and say so.
         entry.items.unshift(...items)
-        warn(`session-mailbox: ${items.length} receipt(s) for ${callerId} are undeliverable — that session is not live in this process; they stay queued and their tickets stay open`)
+        warn(`session-mailbox: ${items.length} receipt(s) for ${callerId} are undeliverable — that session is not live in this process; they stay queued with their tickets open. Nothing retries them on a timer: the next dispatch by that session flushes this queue again, and that is what retries them`)
         return false
       }
       const text = receiptsLib.receiptBatchText(items)
@@ -1550,7 +1619,18 @@ export function apply(ctx, config = {}) {
       })
       const defer = typeof message.id === 'string' ? deferredDelivery() : undefined
       if (defer) {
+        // HANDED OVER, NOT DELIVERED. The batch now waits in memory for the
+        // caller's next human turn, and the ticket records exactly that: it is
+        // closed later, by `onConsumed`, when the receipt is really in the log.
         defer(caller.session, message)
+        deferredBatches.set(String(message.id), [...groups].map(([targetId, owed]) => ({ callerId, targetId, owed })))
+        for (const [targetId] of groups) {
+          try {
+            recordReceiptDeferred({ callerId, targetId, at: Date.now() })
+          } catch {
+            /* a missing mark only costs a duplicate notice after a restart */
+          }
+        }
         delivered = true
       } else {
         if (!warnedLegacyReceipt) {
@@ -1558,21 +1638,15 @@ export function apply(ctx, config = {}) {
           warn('session-mailbox: 未识别到兼容的首步回执接口，继续使用 followup；回执可能唤起模型。')
         }
         delivered = await deliverNotice(caller, message)
+        // The legacy path has no consumption signal: the followup call is the
+        // best evidence available, so the ticket closes there (as it always did).
+        if (delivered) settle(Date.now())
       }
       if (!delivered) {
         entry.items.unshift(...items)
+        deferredBatches.delete(String(message.id))
         warn(`session-mailbox: ${items.length} receipt(s) for ${callerId} were not delivered; they stay queued and their tickets stay open`)
         return false
-      }
-      // Decided after the fact, and only after delivery: a ticket closes because
-      // a receipt actually went out, not because one was attempted.
-      for (const item of items) {
-        if (item.close !== true) continue
-        try {
-          recordReceiptSent({ callerId: item.callerId, targetId: item.id })
-        } catch {
-          /* the receipt is sent; a stale ticket costs a second one after a restart */
-        }
       }
       return true
     } finally {
@@ -1580,9 +1654,20 @@ export function apply(ctx, config = {}) {
       if (entry.items.length === 0) {
         if (pendingReceipts.get(callerId) === entry) pendingReceipts.delete(callerId)
       } else if (delivered) {
-        //Items arrived while this batch was in flight: they get their own window
+        // Items arrived while this batch was in flight: they get their own window
         // rather than riding on the message that has already gone.
-        scheduleFlush(callerId)      }
+        scheduleFlush(callerId)
+      }
+    }
+  }
+
+  /** Was this session archived by the user? Unreadable means "cannot say". */
+  const archivedCaller = (callerId) => {
+    try {
+      const archived = ctx.workspaceRegistry.archivedSessionIds
+      return Array.isArray(archived) && archived.map(String).includes(String(callerId))
+    } catch {
+      return false
     }
   }
 
@@ -1604,13 +1689,17 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Queue one receipt. `close` records the ticket as answered once the batch
-   * that carries it has actually been delivered.
+   * Queue one receipt for ONE dispatch. `close` records the ticket as answered
+   * once the batch that carries it has actually been delivered; `at` is the
+   * instant of the dispatch it describes.
    */
-  const enqueueReceipt = (ticket, options = {}) => {
+  const enqueueReceipt = (ticket, at, options = {}) => {
     const entry = pendingReceipts.get(ticket.callerId) ?? { items: [], timer: undefined }
     pendingReceipts.set(ticket.callerId, entry)
-    entry.items.push({ ...receiptItem(ticket), close: options.close === true })
+    // One receipt per dispatch, even if two triggers race for the same quiet
+    // window: the pair (target, dispatch instant) IS the receipt's identity.
+    if (entry.items.some((item) => item.id === ticket.targetId && item.dispatchedAt === at)) return
+    entry.items.push({ ...receiptItem(ticket, at), close: options.close === true })
     if (entry.items.length >= receiptsBatchMax || receiptsQuietMs <= 0) {
       clearBatchTimer(entry)
       void flushReceipts(ticket.callerId).catch(() => {})
@@ -1634,24 +1723,46 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  /** Re-check the quiet state after IDLE_SETTLE_MS, then queue the receipt. */
+  /** Dispatches of one pair whose receipt is already staged, awaiting the caller. */
+  const stagedDispatches = (callerId, targetId) => {
+    const staged = new Set()
+    for (const groups of deferredBatches.values()) {
+      for (const group of groups) {
+        if (group.callerId !== callerId || group.targetId !== targetId) continue
+        for (const at of group.owed) staged.add(at)
+      }
+    }
+    return staged
+  }
+
+  /** Re-check the quiet state after IDLE_SETTLE_MS, then queue the receipts. */
   const settleIdle = async (agent, ticket) => {
     try {
       // Re-read from disk: another process may have answered this ticket already.
       const fresh = receiptsLib.ticketOf(ticketTable(), ticket.callerId, ticket.targetId)
       if (fresh === undefined || fresh.status !== receiptsLib.OPEN) return
+      // A receipt refused on purpose is not retried every time the target idles;
+      // the reason stays on the ticket instead.
+      if (fresh.undelivered !== undefined) return
       if (String(agent.status) !== 'idle') return
       if (isBusy(agent)) return
+      // ONE RECEIPT PER DISPATCH, and only for dispatches nothing has reported
+      // yet: a second dispatch that landed before the first receipt was produced
+      // is still owed one, and dropping it (or re-sending the staged one) would
+      // both be wrong.
+      const staged = stagedDispatches(fresh.callerId, fresh.targetId)
+      const owed = (fresh.owed ?? []).filter((at) => !staged.has(at))
+      if (owed.length === 0) return
       if (receiptMode === 'all') {
         // This mode already reported every turn; going quiet only ends the ticket.
         try {
-          recordReceiptSent({ callerId: fresh.callerId, targetId: fresh.targetId })
+          recordReceiptSent({ callerId: fresh.callerId, targetId: fresh.targetId, owed })
         } catch {
           /* the ticket stays open; the next idle closes it */
         }
         return
       }
-      enqueueReceipt(fresh, { close: true })
+      for (const at of owed) enqueueReceipt(fresh, at, { close: true })
     } catch {
       /* a receipt that cannot be produced must not disturb the target's idle */
     }
@@ -1718,7 +1829,7 @@ export function apply(ctx, config = {}) {
           const marker = `${receiptsLib.ticketKey(ticket.callerId, ticket.targetId)}:${String(event.turn ?? event.reason ?? '')}`
           if (seen.has(marker)) continue
           seen.add(marker)
-          enqueueReceipt(ticket, { close: false })
+          enqueueReceipt(ticket, ticket.at, { close: false })
         }
       } catch {
         /* observing must never disturb the session that emitted */
@@ -1749,6 +1860,15 @@ export function apply(ctx, config = {}) {
   }
 
   installReceipts()
+
+  // The deferred queue lives in memory only, so a `deferredAt` mark left by a
+  // previous process describes a batch that no longer exists. Clearing it here
+  // turns "silently muted forever" into "reported again at the next idle".
+  try {
+    clearDeferredMarks()
+  } catch {
+    /* an unreadable ticket file already means "no ticket" everywhere else */
+  }
 
   ctx.systemPrompt.context({
     name: 'session:mailbox',

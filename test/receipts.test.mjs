@@ -121,6 +121,55 @@ test('ticket-lifecycle', () => {
   console.log('  open -> close -> reopen keeps exactly one row per pair')
 })
 
+test('ticket-owed-list', () => {
+  console.log('CASE ticket-owed-list')
+  const at = 1_700_000_000_000
+  let tickets = receipts.openTicket({}, { callerId: 'c1', targetId: 't1', at, name: 'worker' })
+  assert.deepEqual(receipts.ticketOf(tickets, 'c1', 't1').owed, [at], 'one dispatch, one owed receipt')
+
+  // A second dispatch BEFORE the first receipt was produced must not erase it:
+  // that overwrite is what lost a receipt on 2026-12-01.
+  tickets = receipts.openTicket(tickets, { callerId: 'c1', targetId: 't1', at: at + 60_000, name: 'worker' })
+  const both = receipts.ticketOf(tickets, 'c1', 't1')
+  assert.deepEqual(both.owed, [at, at + 60_000], 'both dispatches stay owed')
+  assert.equal(both.at, at + 60_000, 'the row still remembers the newest dispatch')
+
+  // A receipt born from dispatch #1 cannot settle dispatch #2.
+  tickets = receipts.closeTicket(tickets, 'c1', 't1', at + 70_000, [at])
+  assert.equal(receipts.isDone(tickets, 'c1', 't1'), false, 'one answered dispatch does not close the row')
+  assert.deepEqual(receipts.ticketOf(tickets, 'c1', 't1').owed, [at + 60_000])
+
+  // Staged (handed over, unread) and refused are recorded states, never `done`.
+  tickets = receipts.markDeferred(tickets, 'c1', 't1', at + 71_000)
+  const staged = receipts.ticketOf(tickets, 'c1', 't1')
+  assert.equal(staged.deferredAt, at + 71_000)
+  assert.equal(staged.status, 'open')
+  tickets = receipts.markUndelivered(tickets, 'c1', 't1', 'archived')
+  const refused = receipts.ticketOf(tickets, 'c1', 't1')
+  assert.equal(refused.undelivered, 'archived')
+  assert.equal(refused.deferredAt, undefined, 'a refusal supersedes the staged mark')
+  assert.equal(refused.status, 'open', 'a refused receipt leaves the ticket open')
+
+  // The last outstanding dispatch closes the row for good.
+  tickets = receipts.closeTicket(tickets, 'c1', 't1', at + 80_000, [at + 60_000])
+  const closed = receipts.ticketOf(tickets, 'c1', 't1')
+  assert.equal(closed.status, 'done')
+  assert.deepEqual(closed.owed, [])
+  assert.equal(closed.undelivered, undefined, 'a closed row carries no refusal')
+  assert.equal(closed.deferredAt, undefined)
+
+  // A dispatch after a closed receipt starts from an empty slate.
+  tickets = receipts.openTicket(tickets, { callerId: 'c1', targetId: 't1', at: at + 90_000 })
+  assert.deepEqual(receipts.ticketOf(tickets, 'c1', 't1').owed, [at + 90_000])
+
+  // Rows written by an older version have no list: open reads as one dispatch,
+  // done as none, and a junk list is filtered rather than trusted.
+  assert.deepEqual(receipts.owedOf({ at, status: 'open' }), [at])
+  assert.deepEqual(receipts.owedOf({ at, status: 'done' }), [])
+  assert.deepEqual(receipts.owedOf({ at, status: 'open', owed: [at + 5, 'x', at + 5, at] }), [at, at + 5])
+  console.log('  owed=[dispatch, dispatch]; one receipt settles one dispatch')
+})
+
 test('source-shape', () => {
   console.log('CASE source-shape')
   const summary = 'x'.repeat(receipts.SUMMARY_LIMIT + 40)

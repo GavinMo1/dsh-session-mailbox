@@ -36,18 +36,25 @@
 10. **子代理在 `execute` 期被拒**，不是在注册期：工具对子代理仍然可见（可见性是宿主注册表的），由 `execute` 里检查并报错。
 11. **`lib/` 下只许 `node:` 内置**；测试只许 `node:test` + `node:assert`。这是它能被 `link:` 进没有 `node_modules` 的 profile 的前提。
 12. **每个工具都必须 `ctx.tools.register(defineTool(...))`**：漏注册的后果是插件加载成功、工具零个、加载器还不报错。
-13. **回执只在「派发」这条路径上记票，送出即销**：`send_session_message` 投递成功后才 `recordDispatchTicket`；回执真送达了才 `recordReceiptSent`（open → done），送不到就保持 open 等下一次机会。回执**本身不记票**、不触发任何二次投递，投递一律 `followup`，**绝不用 `steer`**（状态通知不许切进调用方正在进行的步骤）。票据与边表一样：读路径纯读，淘汰只在写路径。
+13. **回执只在「派发」这条路径上记票；票据记「还欠哪几条回执」，只有真的送到才销票**：`send_session_message` 投递成功后才 `recordDispatchTicket`；一行票据的 `owed` 是这条 `caller → target` 还欠回执的**派发时刻列表**——第二次派发**追加**，不许覆盖（覆盖即 2026-12-01 丢回执的根因）。三种状态必须分清：`open`（还欠）、`open` + `deferredAt`（回执已备好、躺在内存暂存队列等你下一次人工输入）、`done`（回执真进了收件方日志，由 `lib/deferred-receipts.js` 的 `onConsumed` 销）。销票**带自己那条派发的时间戳**：生自旧派发的回执不许把新票据标成完成。收件方已归档时**不投、不排队**，记 `undelivered: archived`，票据保持 `open`。回执**本身不记票**、不触发任何二次投递，投递一律 `followup`，**绝不用 `steer`**（状态通知不许切进调用方正在进行的步骤）。票据与边表一样：读路径纯读，淘汰只在写路径。
 
 ## 验证清单（改完就跑，别口头说「应该没问题」）
 
 ```powershell
 node --check plugins/session-mailbox/index.js
 node --check plugins/session-mailbox/lib/*.js
-node --test plugins/session-mailbox/test/*.test.mjs     # 97 条
+node --test plugins/session-mailbox/test/*.test.mjs     # 125 条
 node scripts/compat-check.mjs                           # 读 app.asar 断言宿主接口
+
+# 真宿主机制测试（用已安装的 dsh-agent-loop，不碰真模型），状态目录必须在 %TEMP% 下：
+$env:ELECTRON_RUN_AS_NODE='1'
+$env:DSH_INSTALL_DIR='<install>\resources\app.asar'
+$env:SESSION_MAILBOX_STATE=Join-Path $env:TEMP ('sm-' + [guid]::NewGuid().ToString('N'))
+& '<install>\DSH NEXT.exe' plugins\session-mailbox\test\installed-loop.mjs
 ```
 
 - 测试只用 fake ctx / 临时 state 目录（`SESSION_MAILBOX_STATE` 覆盖），不碰真实状态。
+- **回执有两条投递分支，测试必须两条都覆盖**：`receipts-live` / `receipts-batch` 的 fake ctx 没有 `agentLoop`，走的是 legacy `followup` 分支（followup 返回即视为送达）；**deferred 主路径**（暂存 → 被 pre-step 消费 → 才销票）由 `test/receipts-deferred.test.mjs` 覆盖，它往 anchor 里放一个假 `@deepseek-ai/dsh-agent-loop` 桩（源码里带着 `supportsDeferredReceipts` 匹配的那三段字面量），因此 `onConsumed` 坏掉会被它抓到。改 deferred 那一段只跑 legacy 用例等于没跑。
 - `index.js` 的编排、冷路径装载、真实落盘只能靠实际运行看——测试覆盖的是 `lib/` 的纯函数与投递步骤。**唯一例外是 `compact_session` 的异步边界**：它是个时序性质，跑起来看不出来，所以 `test/compact-async.test.mjs` 用 fake ctx 直接驱动工具本体（fake 的 `commands.execute` 永不 resolve，断言调用照样立刻返回）。那里的两个 fixture 只是为了让 `index.js` 能被 import（一条 `schemastery` 解析映射 + 一个临时 anchor 里的两行宿主包桩），不是依赖。
 - **热加载**：`dsh-hmr` 不跟踪 junction。改完源码要 `plugin_manager` `set_plugin`（`target` 填 `entryId`，即 `include:<rowId>`）关一次再开，或重启 DSH。
 - **热加载顺序**：先把自己要发的消息发出去，再 reload——关掉这个插件的那一瞬间，`send_session_message` 也一起消失（同一个插件提供的）。
@@ -74,6 +81,9 @@ node scripts/compat-check.mjs                           # 读 app.asar 断言宿
 
 - **重启丢通知**：`compact_session` 的完成通知只是内存里一个 detached 任务的结果。DSH 重启时正在压的那次不会有完成通知，调用方按没压处理（重发一次即可）。不做工程化补救——进程都没了，那次压缩本来也没跑完，补一条「可能压了也可能没压」的记录比沉默更误导。
 - **跨进程看不见**：`compacting` 集合是进程内存，桌面端与 web/qqbot 各有一个 Host 进程，互相不知道对方在压同一个目标。同一进程内重复调用已被挡下；跨进程重复压缩由宿主的 `/compact` 自己报 `busy`。
+- **静默暂存队列只在内存里**：交出去但还没被消费的那批回执（票据 `open` + `deferredAt`）不跨重启/卸载。重启后 `apply` 会清掉残留的 `deferredAt`，让目标下次静下来再报一次——**宁可重复一条，也不静默吞掉**。
+- **归档的收件方不会补报**：`undelivered: archived` 只是证据，恢复归档后那条回执不会自动重发。
+- **收件方不在本进程时，那一批停在内存队列里**：票据保持 `open`（可查、不谎报送达），但**没有定时重试**——要等这个会话下一次派发才会再 flush 一次。判据是「漏一条 + 票据可查」，代价低于为它加一个节流重试器，所以只保证「不静默」。
 
 ## peer 范围怎么维护
 
