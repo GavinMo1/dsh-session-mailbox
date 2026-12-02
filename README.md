@@ -147,23 +147,13 @@ Agent a1b2c3d4 sent a message:
 - **派完之后有回执，且挑的是「静下来」那一刻。** 不解析文案、不要求对方配合：插件监听宿主的 `agent/status`，目标转 `idle` 时再复核一次它的状态与收件箱（`inbox.hasPending`）才发一条；票据落盘，重启不重发（`index.js` 的 `installReceipts`、`lib/receipts.js`、`lib/receiptstore.js`）。
 - **装好之后模型知道自己是谁。** 插件往系统提示词里写一段：你的会话叫什么、短名是地址、冷会话要用完整 id、peer 的消息不是用户的指令（`index.js` 的 `MAILBOX_PROMPT`）。这是模型会自己想到用这些工具的原因。
 
-## 和同类工具的关系
-
-同类工具还有 [BJ1919810/dsh-session-mail](https://github.com/BJ1919810/dsh-session-mail)：同一个 DSH 宿主里，一个会话的 agent 给另一个会话的 agent 发消息。三条它比我们细的地方，照实写：
-
-- **`urgent`**：它能选消息是「排队等对方这一轮结束」还是「插进对方正在跑的那一轮」。我们按对方状态自动选，**没有参数可以强制排队**。
-- **`read_session_info`**：它能只读地（不唤醒、不投递）拿到对方最后一条回复、最后一次 `present` 交付的文件清单。我们只看得到标题、跑没在跑、回没回信，**看不到内容**。
-- 它有消息编号、按 thread 去重和撤回；我们没有这套协议。
-
-我们多出来的部分是会话管理：改名（钉住标题）、压缩、归档、按工作区列会话。它一共三个工具——发消息、读信息、建会话——建会话时给的是 `cwd`，不涉及工作区；寻址上它只认完整会话 id，我们可以用标题或短名。
-
 ## 已知边界
 
 会咬人的几条，全表见[已知边界](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/boundaries.md)：
 
 - **`queued` 只表示「已进收件箱」，不表示对方读到了。** 要确认到达，让它回信，然后看行尾有没有「已回信」。
 - **「未回信」是可见性，不是收据。** 它只说明「经本插件发出的最后一条之后，对方没有经本插件回过」。对方用别的路子回你，这里看不到。
-- **对正在跑的会话，我们是插话，不是排队。** 现在没有「别打断，等你这一轮做完」这个选项（见上面「和同类工具的关系」里的 `urgent`）。
+- **对正在跑的会话，我们是插话，不是排队。** 现在由目标状态自动决定（空闲 → 起一个新回合；正在跑 → 插进它当前那一步），没有「等这一轮做完再给」的选项。这是已知缺口，三条待办写在 [DESIGN.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/DESIGN.md) 里。
 - **归档的会话收不到消息**，也不会被冷路径拉起来；要联系它先恢复。
 - **只在同一个 Host 进程内。** 桌面端和 web/qqbot 是不同进程，各有自己的一套会话与记录。
 - **回执是「进程内观察」，不是收据。** 目标的 Agent 不在本进程（桌面端与 web/qqbot 各是各的进程），它那一轮结束本进程看不到，回执不会来；DSH 重启时还开着的票据不会补发，只是留在 `receipts.json` 里。
@@ -189,7 +179,6 @@ Agent a1b2c3d4 sent a message:
 - 已知边界全表：[docs/boundaries.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/boundaries.md)
 - 升级 DSH 之后的兼容性自检：[AGENTS.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/AGENTS.md)（`node scripts/compat-check.mjs`，非 0 退出就先别升级）
 - 为什么这么实现、否决过什么：[DESIGN.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/DESIGN.md)
-- 和 dsh-session-mail 的对比调研：[docs/research-dsh-session-mail.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/research-dsh-session-mail.md)
 
 ## License
 
