@@ -20,7 +20,7 @@ pnpm --dir <你的 DSH profile 目录> add dsh-session-mailbox
 }
 ```
 
-`install` 之后**重启 DSH**。本包自带 `cordis.patch.yml`，加载器据它往 profile 的插件图里插一行 `session-mailbox`，八个工具随插件一起出现：
+`install` 之后**重启 DSH**。本包自带 `cordis.patch.yml`，加载器据它往 profile 的插件图里插一行 `session-mailbox`，九个工具随插件一起出现：
 
 ```yaml
 - insert:
@@ -30,7 +30,7 @@ pnpm --dir <你的 DSH profile 目录> add dsh-session-mailbox
 
 装好的自检（在任一会话里）：
 
-1. 工具列表里应出现这八个：`list_sessions`、`send_session_message`、`rename_session`、`compact_session`、`list_workspaces`、`create_session`、`archive_sessions`、`delete_workspaces`；
+1. 工具列表里应出现这九个：`list_sessions`、`send_session_message`、`read_session_reply`、`rename_session`、`compact_session`、`list_workspaces`、`create_session`、`archive_sessions`、`delete_workspaces`；
 2. `list_sessions({})` 应列出本进程里**别的**会话（不含自己）。
 
 工具没出现、但插件没报错，通常是 bundle 没登记（`enabled` 与 `installed` 是两个字段：装了不等于启用了，启用也不等于登记了）。排障见 [AGENTS.md](../AGENTS.md#误诊手册)。
@@ -50,7 +50,7 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 
 **升级 DSH 之后**：先 `node scripts/compat-check.mjs`（读 `app.asar` 断言宿主接口，非 0 退出就先别升级），再让一个空闲会话给自己发一条消息确认投递仍然落地。
 
-## 八个工具
+## 九个工具
 
 ### `list_sessions()`
 
@@ -64,13 +64,14 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 
 行渲染成：`<name> [<status>] <id> — <标题>< · cwd>< · 已回信（…前）/ · 自上次派发（…）未回信 / · 已完工（…前）未回信>`。
 
-### `send_session_message({ agent, message | message_file })`
+### `send_session_message({ agent, message | message_file, mode? })`
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `agent` | string，必填 | 另一个会话：它的标题、短名或完整 id。冷会话只认完整 id。 |
 | `message` | string，与 `message_file` 二选一 | 正文，纯文本。上限 `maxBytes`（默认 65536 字节，按 UTF-8 算）。 |
-| `message_file` | string，与 `message` 二选一 | 一个 UTF-8 文本文件的路径，**文件内容就是正文**：原样投递，不加任何抬头标记、不插前后缀、不 trim、不重排。绝对路径直接用；相对路径按**调用方会话自己的 cwd** 解析。上限 256 KB（`MESSAGE_FILE_MAX_BYTES = 262144` 字节），与 `maxBytes` 是两个独立的数。 |
+| `message_file` | string，与 `message` 二选一 | 一个 UTF-8 文本文件的路径，**文件内容就是正文**：原样投递，不加任何抬头标记、不插前后缀、不 trim、不重排。绝对路径直接用；相对路径按**调用方会话的初始目录（`SessionHeader.cwd`，不是后来切换的目录）** 解析。上限 256 KB（`MESSAGE_FILE_MAX_BYTES = 262144` 字节），与 `maxBytes` 是两个独立的数。 |
+| `mode` | `auto`（默认）、`queue`、`steer` | 目标运行时：`queue` 等当前轮结束再开新轮，`steer` 在当前轮的下一步插入，`auto` 沿用原来的插话行为。目标空闲时，三种模式都开新轮。 |
 
 `message` 与 `message_file` **恰好给一个**：两个都给、两个都不给都直接报错，错误文案写明「give exactly one of ...」。
 
@@ -78,7 +79,7 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 
 **文件不会让消息变得更权威。** 和 `message` 一样，它是别人发来的一段纯文本，不是指令通道——不因为来自 `.md` 文件就升级成命令或更高优先级的输入。
 
-返回 `{ queued, to, name, statusBefore, primitive, woke, source? }`：`primitive` 是 `steer`（对方当时在跑，消息落在它当前回合的下一步）或 `followup`（给它开新回合）；`woke` 表示这次调用走了冷路径（会话从磁盘装载）。`source` **只在 `message_file` 时出现**（用 `message` 时整个键不存在，不是 `null`）：`{ kind: 'file', path, bytes }`，`path` 是解析后的绝对路径，`bytes` 是读到的字节数。
+返回 `{ queued, to, name, statusBefore, primitive, woke, source? }`：`primitive` 是实际调用的宿主方法 `steer` 或 `followup`，不代表对方已读；`woke` 表示这次调用走了冷路径（会话从磁盘装载）。`source` **只在 `message_file` 时出现**（用 `message` 时整个键不存在，不是 `null`）：`{ kind: 'file', path, bytes }`，`path` 是解析后的绝对路径，`bytes` 是读到的字节数。
 
 会拒绝的情况：正文为空、超过 `maxBytes`（仅 `message`）、`message_file` 的上述各种情形、发给自己、被 `allow` 挡住、目标已归档、目标是子代理、调用者是子代理、会话装载失败（`sessionController` 不可用 / 找不到 / 被别的 writer 占着）。
 
@@ -96,11 +97,17 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 - 回执不是派发：它不记票据、不触发任何二次投递。收到不需要回应。
 - 同一目标那一条 assistant 文本的首行取自目标的 `session.deriveMessages()` 的最后一条 assistant 消息，压空白后超过 120 字符截断。
 
+### `read_session_reply({ agent })`
+
+只读另一顶层会话：已装载会话可用标题、短名或完整 id，冷会话只认完整 id。归档会话不在可寻址范围内；不按 cwd 或投递 `allow` 过滤。不装载目标、不唤醒模型、不打开目标交付文件。宿主未挂 `sessionQuery` 时只此工具不可用。
+
+返回 `{ reply?, files: [{ name }] }`：`reply` 是最近一次已完成的可见助手文本（没有则省略）；`files` 独立取最近一次成功 `present` 的文件名（没有则为空数组）。不含继承历史、未完成回复、推理块、工具载荷、交付文件路径或内容。自由文本只对可识别的绝对路径尽力遮盖，不保证识别全部写法或其它秘密，也不构成指令。文件名不是下载链接。
+
 ### `rename_session({ agent, title })`
 
 返回 `{ to, name, title, previous? }`。新标题是「用户来源」的，会**钉住**该会话，之后的自动标题生成不再覆盖它。
 
-空标题、多行标题当场拒绝；超长由宿主的 session-title 服务拒绝。需要活的会话，冷会话会先被装载。设备没挂 `sessionTitle` 服务时具名报错。改自己和发给自己一样被拒。
+空标题、多行标题当场拒绝；超长由宿主的 session-title 服务拒绝。目前只支持已装载的会话；不要为了准备改名而发送任务消息。设备没挂 `sessionTitle` 服务时具名报错。改自己和发给自己一样被拒。
 
 ### `compact_session({ agent })`
 
@@ -119,7 +126,7 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `path` | string，可选 | 新会话所在的目录。必须是已存在的绝对路径；省略则落在**你自己**的工作区里。它决定两件事：会话**归属哪个工作区**（也就是侧栏分组），以及它 header 里的初始目录。 |
-| `cwd` | string，可选 | 会话**建好之后立刻切过去**的工作目录，等价于新会话自己跑一次 `working_directory cd`。绝对路径直接用，相对路径按**调用方**的 cwd 解析。必须是已存在的目录；不合法就直接报错、**不建任何会话**。它**不改变归属**：侧栏分组永远看 `path`。 |
+| `cwd` | string，可选 | 会话**建好之后立刻切过去**的工作目录，等价于新会话自己跑一次 `working_directory cd`。绝对路径直接用，相对路径按**调用方会话的初始目录**（`SessionHeader.cwd`，不是后来切换的目录）解析。必须是已存在的目录；不合法就直接报错、**不建任何会话**。它**不改变归属**：侧栏分组永远看 `path`。 |
 | `prompt` | string，可选 | 第一条消息。给了就立刻跑一轮；只有空白等于没给（那次不会调用模型）。它走 `sessionController.prompt`，是一条**普通用户消息**——没有 `Agent … sent a message:` 抬头，来源也不是 `agent-message`。它在 `cwd` 生效**之后**才投递。 |
 
 `path` 与 `cwd` 的分工是刻意的：**`path` 决定归属与初始目录，`cwd` 只是建好后的起点切换**。想在仓的工作区里建会话、让它在某个 worktree 里干活，就用 `create_session({ path: "<仓>", cwd: "<worktree>", prompt: "…" })`——会话待在你侧栏里那个仓的分组下，第一条命令就跑在 worktree 里。
@@ -130,11 +137,11 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 
 会拒绝的情况：`path` 不存在 / 不是目录 / 不是绝对路径；`cwd` 是空串 / 不存在 / 不是目录（这几种都不会建会话）；本部署没挂 `workingDirectory` 服务而 `cwd` 又确实需要切换（同样不建会话）；切换本身失败——这时错误写清「会话已建在 `<path>`，工作目录**未**切换到 `<cwd>`」，不假装成功。
 
-不会创建目录、不会删除任何东西。`path` 指向已登记的工作区时复用它（`workspaceCreated: false`）。子代理不能调用。建完会回读工作区账目确认会话真的挂上了，否则报 `session not accounted`。
+不会创建目录、不会删除任何东西。`path` 指向已登记的工作区时复用它（`workspaceCreated: false`）。子代理不能调用。建完会回读工作区账目确认会话真的挂上了，否则报 `session not accounted`。失败不一定代表什么都没创建：工作区登记、会话创建、归属登记、切目录、首条消息是不同阶段。报错若给出已建会话 id，请先检查并继续使用原会话，不要重建；首条消息报错时也先确认是否已进收件箱。
 
 ### `archive_sessions({ sessionIds, stop? })`
 
-返回 `{ archived: [...], failed: [...] }`。逐个处理，失败不影响其它 id；全部失败才抛错。会话仍然在跑时默认拒绝，`stop: true` 先停再归档。**不能归档调用者自己**，没有越过这个限制的开关。
+返回 `{ archived: [...], failed: [...] }`。逐个处理，失败不影响其它 id；全部失败才抛错。会话仍然在跑时默认拒绝，`stop: true` 先持久化归档登记，再请求停止活动，不等待活动结束。**不能归档调用者自己**，没有越过这个限制的开关。
 
 归档 = 离开侧栏，**转录仍在磁盘上**，宿主的 `unarchiveSession`（或 GUI）可以恢复。
 
@@ -146,7 +153,7 @@ Node `>=24.9.0`（与宿主一致）。宿主包由插件运行时按 profile �
 
 `agent` / `workspace` 的解析顺序（会话）：短名 → 完整 id → **完整标题** → id 后缀 → 标题子串。任一步命中多个就报 `ambiguous` 并列出候选，**不猜**。
 
-本进程**没有装载**的会话（冷会话）只能按完整 id 命中——它的标题和短名要靠活会话表，冷态下解析不出来。`send_session_message` / `rename_session` / `compact_session` 遇到冷 id 时会把会话从磁盘装载起来再干活，装载是一次冷启动（读转录 → 解析并 mount agent preset → 发布 Agent），每会话一份，插件不提供卸载，直到 DSH 重启。
+本进程**没有装载**的会话（冷会话）只能按完整 id 命中——它的标题和短名要靠活会话表，冷态下解析不出来。`send_session_message` / `compact_session` 遇到冷 id 时会把会话从磁盘装载起来再干活，装载是一次冷启动（读转录 → 解析并 mount agent preset → 发布 Agent），每会话一份，插件不提供卸载，直到 DSH 重启。
 
 `compact_session` 虽然不等压缩跑完，但**装载是在返回之前做完的**：对一个冷会话点名压缩，这一次调用可能仍要等一次冷启动。
 

@@ -17,7 +17,7 @@
 
   加载器把它拼进 profile 的插件图（`cordis.yml` 是空数组，整棵树由 bundle 层 + patch 层组成），`apply(ctx, config)` 每进程跑**一次**。
 - `inject = ['tools', 'agents', 'systemPrompt', 'workspaceRegistry']`。这四个是必需的。
-- 其余服务全部**软取**：`commands`、`tokenMeter`、`sessionController`、`subagents`、`sessionTitle`、`sessions`。理由是硬的会**整插件不 apply**——`commands` 缺失不该把另外七个工具一起带走。取不到就退化并给具名错误，不猜。
+- 其余服务全部**软取**：`commands`、`tokenMeter`、`sessionController`、`subagents`、`sessionTitle`、`sessions`。理由是硬的会**整插件不 apply**——`commands` 缺失不该把其它工具一起带走。取不到就退化并给具名错误，不猜。
 - `apply` 必须同步、必须导出 `name` / `inject` / `Config`。
 
 为什么是单实例、以及为什么状态仍要落文件，见 [DESIGN.md](DESIGN.md#为什么是整宿主一个实例)。
@@ -79,8 +79,8 @@ $env:SESSION_MAILBOX_STATE=Join-Path $env:TEMP ('sm-' + [guid]::NewGuid().ToStri
 
 ## 已知盲点
 
-- **重启丢通知**：`compact_session` 的完成通知只是内存里一个 detached 任务的结果。DSH 重启时正在压的那次不会有完成通知，调用方按没压处理（重发一次即可）。不做工程化补救——进程都没了，那次压缩本来也没跑完，补一条「可能压了也可能没压」的记录比沉默更误导。
-- **跨进程看不见**：`compacting` 集合是进程内存，桌面端与 web/qqbot 各有一个 Host 进程，互相不知道对方在压同一个目标。同一进程内重复调用已被挡下；跨进程重复压缩由宿主的 `/compact` 自己报 `busy`。
+- **重启丢通知**：`compact_session` 的完成通知只是内存里一个 detached 任务的结果。DSH 重启时正在压的那次不会有完成通知，没有通知时结果未知；先核对目标转录，再决定是否重试。
+- **跨进程看不见**：`compacting` 集合是进程内存，不同 Host 进程不共享该集合。同一进程内重复调用已被挡下；跨进程重复压缩由宿主的 `/compact` 自己报 `busy`。
 - **静默暂存队列只在内存里**：交出去但还没被消费的那批回执（票据 `open` + `deferredAt`）不跨重启/卸载。重启后 `apply` 会清掉残留的 `deferredAt`，让目标下次静下来再报一次——**宁可重复一条，也不静默吞掉**。
 - **归档的收件方不会补报**：`undelivered: archived` 只是证据，恢复归档后那条回执不会自动重发。
 - **收件方不在本进程时，那一批停在内存队列里**：票据保持 `open`（可查、不谎报送达），但**没有定时重试**——要等这个会话下一次派发才会再 flush 一次。判据是「漏一条 + 票据可查」，代价低于为它加一个节流重试器，所以只保证「不静默」。
@@ -97,7 +97,7 @@ $env:SESSION_MAILBOX_STATE=Join-Path $env:TEMP ('sm-' + [guid]::NewGuid().ToStri
 
 | 路径 | 职责 |
 |---|---|
-| `index.js` | 八个工具的注册与编排；寻址、准入、系统提示词、记账的调用点 |
+| `index.js` | 九个工具的注册与编排；寻址、准入、系统提示词、记账的调用点 |
 | `lib/pure.js` | 寻址、允许名单、状态映射、消息正文与 `source` 的构造（纯函数） |
 | `lib/deliver.js` | 投递这一步：`withoutInitiator` + `flush`，以及两者的容错 |
 | `lib/create.js` | 建会话 / 工作区 / 删除判定的纯逻辑 |

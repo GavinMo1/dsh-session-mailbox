@@ -1,6 +1,6 @@
 # dsh-session-mailbox
 
-**DSH 会话之间的消息。** 一个会话能列出旁边的会话、给它们发消息、改它们的标题、压缩它们的历史、新建和归档它们——八个工具，模型自己调。
+**DSH 会话之间的消息。** 一个会话能列出旁边的会话、给它们发消息、查它们的最近回复、改它们的标题、压缩它们的历史、新建和归档它们——九个工具，模型自己调。
 
 DSH 里「一个会话」就是侧栏里的一行，而一行默认不知道旁边还有别的行。想分工，你得自己在另一个窗口开一个会话，跑完再把结论复制回来；想收尾，模型看不见自己刚开了哪些会话，也没办法把它们从侧栏收走；会话之间唯一的地址是一串 id。这个插件把这几件事变成工具调用，你不用再当传声筒。
 
@@ -16,7 +16,7 @@ pnpm --dir <你的 DSH profile 目录> add dsh-session-mailbox
 { "dsh": { "profile": { "bundles": ["dsh-session-mailbox"] } } }
 ```
 
-装好的判据：任一会话里 `list_sessions({})` 能列出**别的**会话（它不会列自己）。八个工具一个都没出现、插件却加载成功，九成是 bundle 没登记——「装了」「启用了」「登记了」是三件事。见[安装与兼容性](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/reference.md#安装)。
+装好的判据：任一会话里 `list_sessions({})` 能列出**别的**会话（它不会列自己）。九个工具一个都没出现、插件却加载成功，九成是 bundle 没登记——「装了」「启用了」「登记了」是三件事。见[安装与兼容性](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/reference.md#安装)。
 
 ## 一次真实调用
 
@@ -52,18 +52,19 @@ send_session_message({ agent: "ba4330b6", message_file: "dev/report.md" })
 → message queued to session ba4330b6 (session-ba4330b6…) via followup; the target was inactive before the call
 ```
 
-`message_file` 与 `message` **恰好给一个**。文件内容**就是**正文：逐字原样投递，不加抬头标记、不插前后缀、不 trim；相对路径按调用方会话自己的 cwd 解析，报错时打出解析后的绝对路径。路径不存在、是目录、空文件、超过 256 KB、含 NUL 字节的二进制——每种都直接报错，不静默降级。返回里多一个 `source: { kind: 'file', path, bytes }`，说明这条消息是从哪个文件读的。
+`message_file` 与 `message` **恰好给一个**。文件内容**就是**正文：逐字原样投递，不加抬头标记、不插前后缀、不 trim；相对路径按调用方会话的初始目录（不是后来切换的目录）解析，报错时打出解析后的绝对路径。路径不存在、是目录、空文件、超过 256 KB、含 NUL 字节的二进制——每种都直接报错，不静默降级。返回里多一个 `source: { kind: 'file', path, bytes }`，说明这条消息是从哪个文件读的。
 
 **文件不会让消息更有分量**：和 `message` 一样，它是别人发来的一段纯文本，不是指令通道，不因为来自 `.md` 就升级成命令。
 
 主会话再 `list_sessions({})`，那一行的行尾就变成 `· 已回信（不到 1 分钟前）`。用完 `archive_sessions({ sessionIds: [...] })` 收走，侧栏就干净了。
 
-## 八个工具
+## 九个工具
 
 | 工具 | 干什么 |
 |---|---|
 | `list_sessions()` | 列出本进程内其它 top-level 会话：短名、完整 id、标题、`running`/`inactive`、cwd。纯读：不投递、不唤醒任何人。和你交换过消息的会话，行尾多一句「已回信 / 未回信 / 已完工…未回信」。 |
-| `send_session_message({ agent, message \| message_file })` | 给另一个会话投一条纯文本，返回 `{ queued, to, name, statusBefore, primitive, woke, source? }`。`primitive` 说明这次是插进对方当前 step（`steer`）还是给它开新回合（`followup`）。`message` 与 `message_file` 二选一：前者内联正文，后者给一个 UTF-8 文件路径（原样投递，≤256 KB），用文件时返回里带 `source: { kind: 'file', path, bytes }`。 |
+| `send_session_message({ agent, message \| message_file, mode? })` | 给另一个会话投一条纯文本，返回 `{ queued, to, name, statusBefore, primitive, woke, source? }`。`primitive` 报告调用的宿主方法（`steer` 或 `followup`），不代表对方已读。`message` 与 `message_file` 二选一：前者内联正文，后者给一个 UTF-8 文件路径（原样投递，≤256 KB），用文件时返回里带 `source: { kind: 'file', path, bytes }`。 |
+| `read_session_reply({ agent })` | 不唤醒目标，只查最近一次已完成的助手回复与最近一次成功展示的文件名；冷会话用完整 id。不读取交付文件。 |
 | `rename_session({ agent, title })` | 给另一个会话换标题。新标题是「用户来源」的，会**钉住**它，之后的自动标题生成不再覆盖。 |
 | `compact_session({ agent })` | 让对方跑宿主自己的 `/compact`。**发起就返回** `{ status: 'started', … }`，压缩在后台跑，压完把前后 token 当一条消息送回给你。 |
 | `list_workspaces({ workspace? })` | 每行 `<id> \| <title> \| <path> \| sessions: <n>`；给 `workspace` 就展开它的 `session: <id>` 行。冷会话的 id 通常是从这里拿的。 |
@@ -90,7 +91,7 @@ create_session({ path: "D:/work/my-repo", cwd: "D:/work/my-repo/.worktrees/fix-1
 - 会话**归属** `D:/work/my-repo` 那个工作区——侧栏分组不变；
 - 会话建好后立刻切到 worktree，第一条消息在切完之后才投递，所以它第一条命令就落在 worktree 里。
 
-`cwd` 不给就是今天的行为，一个字都不差。`cwd` 不存在 / 是文件 / 空串，直接报错且**不建任何会话**；切换本身失败时，错误会明说「会话已建在 `<path>`，工作目录**未**切换到 `<cwd>`」，不假装成功。返回值里 `workingDirectory` 是最终有效目录，真切过才多一个 `cwdShifted: true`。
+`cwd` 不给就是今天的行为，一个字都不差。`cwd` 不存在 / 是文件 / 空串，直接报错且**不建任何会话**；切换本身失败时，错误会明说「会话已建在 `<path>`，工作目录**未**切换到 `<cwd>`」，不要直接重建。返回值里 `workingDirectory` 是最终有效目录，真切过才多一个 `cwdShifted: true`。
 
 ## 对方收到的是什么
 
@@ -105,7 +106,7 @@ Agent a1b2c3d4 sent a message:
 - **模型读到的是文本**：第一行是宿主自己的 `Agent <短名> sent a message:` 形状，第二行是发送方的标题（给人读）。
 - **界面和日志读到的是来源，不是文本**：这条消息的来源是 `{ kind: 'agent-message', form: 'relay', senderSessionId }`，所以在网页里它不是用户气泡，而是一行折叠的「上下文注入」，展开有 `from session <会话 id>`。**想用程序判断一条消息是 agent 发的还是人打的，读 `source.kind`，不要读正文**——正文谁都能写，来源是运行时给的。
 - **回信**：拿对方消息头里的短名直接 `send_session_message({ agent: "a1b2c3d4", message: "…" })`。短名就是地址。
-- **什么时候到**：对方空闲时，这条消息是新回合的第一步（`followup`）；对方正在跑，它落在**那一个回合**的下一步（`steer`）。插话不抢占正在执行的那个工具调用——对方正在跑一条前台命令时，要等它返回。
+- **什么时候到**：不传 `mode` 保持原样。对方忙时，想让它做完当前轮再看就用 `mode: "queue"`；想在它当前轮的下一步更正消息就用 `mode: "steer"`。插话也不抢占正在执行的工具。见[取消和归档的影响](docs/boundaries.md#投递)。
 
 ## 派完之后：回执
 
@@ -151,16 +152,16 @@ Agent a1b2c3d4 sent a message:
 
 会咬人的几条，全表见[已知边界](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/boundaries.md)：
 
-- **`queued` 只表示「已进收件箱」，不表示对方读到了。** 要确认到达，让它回信，然后看行尾有没有「已回信」。
+- **`queued` 只表示「已进收件箱」，不表示对方读到了。** 要确认到达，请它回信；缺回执不要直接重派。
 - **「未回信」是可见性，不是收据。** 它只说明「经本插件发出的最后一条之后，对方没有经本插件回过」。对方用别的路子回你，这里看不到。
-- **对正在跑的会话，我们是插话，不是排队。** 现在由目标状态自动决定（空闲 → 起一个新回合；正在跑 → 插进它当前那一步），没有「等这一轮做完再给」的选项。这是已知缺口，三条待办写在 [DESIGN.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/DESIGN.md) 里。
+
 - **归档的会话收不到消息**，也不会被冷路径拉起来；要联系它先恢复。
-- **只在同一个 Host 进程内。** 桌面端和 web/qqbot 是不同进程，各有自己的一套会话与记录。
-- **回执是「进程内观察」，不是收据。** 目标的 Agent 不在本进程（桌面端与 web/qqbot 各是各的进程），它那一轮结束本进程看不到，回执不会来；DSH 重启时还开着的票据不会补发，只是留在 `receipts.json` 里。
+- **投递和回执观察由当前 Host 处理。** 只读查询以当前 Host 的 `sessionQuery` 可见语料为准，不取决于是否共用 mailbox 状态文件。
+- **回执是「进程内观察」，不是收据。** 目标的 Agent 不在本进程时，它那一轮结束本进程看不到，回执不会来；DSH 重启时还开着的票据不会补发，只是留在 `receipts.json` 里。
 - **维护期也算 idle。** 宿主在压缩（`maintenance`）时 `status` 也报 `idle`，这时可能提前发一条回执 —— 那一轮之后对方还会继续干，别把回执当成「彻底完事」。
 - **回执暂存只在内存里。** 已交给静默暂存队列但尚未消费的批次不保证跨重启或卸载保留；票据此时是 `open` + `deferredAt`，重启后插件会清掉这个记号，目标下次静下来再报一次（宁可重复一次，也不静默吞掉）。合批窗口内还没交接的回执同样只是打开的票据。
 - **归档的收件方不会被回执叫醒，也不会补报。** 恢复归档后不会自动补发那条回执，票据上留着 `undelivered: archived` 作为证据。
-- **同一台机器上两个 Host 进程共用一个 `receipts.json`**（桌面端 + web/qqbot）：A 进程里正在暂存的那批会被 B 进程启动时的清理动作清掉「已暂存」标记，于是那边可能再报一次 —— 结果是**重复一条**，不是丢一条。
+- **若多个 Host 进程指向同一个 mailbox 状态目录，它们共用 `receipts.json`**：A 进程里正在暂存的那批会被 B 进程启动时的清理动作清掉「已暂存」标记，于是那边可能再报一次 —— 结果是**重复一条**，不是丢一条。
 - **不要把 state 目录与 0.17.0 及更早的插件共用**：旧版改写票据只写 `at`/`status`，会抹掉 `owed`（欠账丢失）。同一个 profile 升级即可，不要新老版本指向同一个 `SESSION_MAILBOX_STATE`。
 - **合并的条数上限是 `receiptsBatchMax`，但清单本身不截断**：一个窗口内攒到 3 条就立即投，所以正常情况不会很长；把 `receiptsBatchMax` 调很大又让 `receiptsQuietMs` 也很长时，才可能收到一屏长度的汇总。
 - **`receipts: 'off'` 时不记票据，也就不会出现 `reply: 'done'`**（`all` / `idle-only` 都有）。
@@ -168,7 +169,7 @@ Agent a1b2c3d4 sent a message:
 
 ## 卸载
 
-从 profile 的 `dsh.profile.bundles` 与 `dependencies` 各删一行 → `pnpm --dir <profile> install` → 重启。重启后工具列表里应**没有**这八个工具。只把 `enabled` 关掉不算卸载。
+从 profile 的 `dsh.profile.bundles` 与 `dependencies` 各删一行 → `pnpm --dir <profile> install` → 重启。重启后工具列表里应**没有**这九个工具。只把 `enabled` 关掉不算卸载。
 
 卸载不会回头修改既有转录：旧会话里仍留着当时注入的系统提示词快照，以及 `source.kind === 'agent-message'` 的历史事件（这类事件不进 `session export`）。
 
