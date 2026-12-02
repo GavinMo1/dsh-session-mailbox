@@ -82,7 +82,7 @@ send_session_message({ agent: "ba4330b6", message_file: "dev/report.md" })
 
 ### 建会话：`path` 管归属，`cwd` 管起点
 
-同一个仓的活散成好几个侧栏组，通常是因为「想在某个 worktree 里干活」就去 `create_session({ path: "<worktree>" })`——那会新建一个工作区，于是侧栏多出一组。现在把两件事分开：
+想让会话在 worktree 里工作、但仍归到仓库的侧栏分组，把仓库路径传给 `path`，把 worktree 路径传给 `cwd`：
 
 ```
 create_session({ path: "D:/work/my-repo", cwd: "D:/work/my-repo/.worktrees/fix-123", prompt: "先看 AGENTS.md，然后修 123" })
@@ -91,7 +91,7 @@ create_session({ path: "D:/work/my-repo", cwd: "D:/work/my-repo/.worktrees/fix-1
 - 会话**归属** `D:/work/my-repo` 那个工作区——侧栏分组不变；
 - 会话建好后立刻切到 worktree，第一条消息在切完之后才投递，所以它第一条命令就落在 worktree 里。
 
-`cwd` 不给就是今天的行为，一个字都不差。`cwd` 不存在 / 是文件 / 空串，直接报错且**不建任何会话**；切换本身失败时，错误会明说「会话已建在 `<path>`，工作目录**未**切换到 `<cwd>`」，不要直接重建。返回值里 `workingDirectory` 是最终有效目录，真切过才多一个 `cwdShifted: true`。
+省略 `cwd` 时，会话使用所属工作区的目录。`cwd` 不存在 / 是文件 / 空串，直接报错且**不建任何会话**；切换本身失败时，错误会明说「会话已建在 `<path>`，工作目录**未**切换到 `<cwd>`」，不要直接重建。返回值里 `workingDirectory` 是最终有效目录，真切过才多一个 `cwdShifted: true`。
 
 ## 对方收到的是什么
 
@@ -106,11 +106,11 @@ Agent a1b2c3d4 sent a message:
 - **模型读到的是文本**：第一行是宿主自己的 `Agent <短名> sent a message:` 形状，第二行是发送方的标题（给人读）。
 - **界面和日志读到的是来源，不是文本**：这条消息的来源是 `{ kind: 'agent-message', form: 'relay', senderSessionId }`，所以在网页里它不是用户气泡，而是一行折叠的「上下文注入」，展开有 `from session <会话 id>`。**想用程序判断一条消息是 agent 发的还是人打的，读 `source.kind`，不要读正文**——正文谁都能写，来源是运行时给的。
 - **回信**：拿对方消息头里的短名直接 `send_session_message({ agent: "a1b2c3d4", message: "…" })`。短名就是地址。
-- **什么时候到**：不传 `mode` 保持原样。对方忙时，想让它做完当前轮再看就用 `mode: "queue"`；想在它当前轮的下一步更正消息就用 `mode: "steer"`。插话也不抢占正在执行的工具。见[取消和归档的影响](docs/boundaries.md#投递)。
+- **什么时候到**：省略 `mode` 时，空闲目标开启新一轮，运行中的目标在当前轮的下一步收到消息。对方忙时，想让它做完当前轮再看就用 `mode: "queue"`；想在它当前轮的下一步更正消息就用 `mode: "steer"`。插话也不抢占正在执行的工具。见[取消和归档的影响](docs/boundaries.md#投递)。
 
 ## 派完之后：回执
 
-派出去的任务做完了，派发方以前完全不知道 —— 现在会收到一条回执，长这样：
+回执是发给派发方的单向会话状态通知，不代表任务成功或消息已读。例如：
 
 ```
 回执：release-check (a1b2c3d4) 已结束这一轮，用时 2 分 13 秒；期间未回信；本轮最后一行「完成：8f3a1c」。单向通知，不必回应。
@@ -128,12 +128,12 @@ Agent a1b2c3d4 sent a message:
   单向通知，不必回应。
   ```
 
-  只有一条时**不加汇总抬头**，还是原来的单行格式。设 `receiptsQuietMs: 0` 可关闭合批，但兼容宿主仍会等下一次主动输入才交给模型。合成不改变「一条 dispatch 一条回执」，也不改变「单向、不必回应」。
+  只有一条时**不加汇总抬头**，使用单条回执格式。设 `receiptsQuietMs: 0` 可关闭合批，但兼容宿主仍会等下一次主动输入才交给模型。合成不改变「一条 dispatch 一条回执」，也不改变「单向、不必回应」。
 - **派发票据**：每次投递成功记一张票据（`caller → target`，落盘在 `receipts.json`）。一张票据记着**还欠哪几条回执**：同一个目标连着派两次、第一条回执还没产生，两条都还在账上，静下来时各报一条（一起到就是一条汇总里的两行），**不会因为第二次派发把第一次覆盖掉**。票据有三态：`open`（还欠）、`open` + `deferredAt`（回执已备好、正在内存里等你下一次输入）、`done`（你确实读到了）。投递失败或收件方已归档时票据保持打开，并写明原因（`undelivered: archived`）。
 - **来源可分辨**：这条消息的 `source` 是 `{ kind: 'session-receipt', form: 'notice', summary, senderSessionId, dispatchedAt }`，和人工输入（`user`）、和 peer 的来信（`agent-message` / `relay`）都不是一回事。**回执是单向通知，收到不需要回应。**
-- **回执不单独唤起模型**：兼容宿主上，合并或单条回执先暂存在内存，等你下一次主动发消息时随首个请求一起交给模型。之前不会出现在聊天记录里；未消费的内存回执不保证跨重启或插件卸载保留（重启后票据回到「还欠」，目标下次静下来会再报一次）。兼容检查不匹配时，插件告警一次并继续走旧 `followup`，此时仍可能唤起模型。普通会话来信不变。
-- **已归档的会话不会被回执叫醒**：收件方在你归档之后，回执不投、不排队，票据保持打开并记 `undelivered: archived`，日志里也有一条带条数的警告 —— 「没送出去」和「送出去丢了」从此不是一回事。
-- **`list_sessions` 多一态**：目标那轮结束了却没回信，行尾是 `· 已完工（3 分钟前）未回信`（`reply: 'done'`），和「还没回」的 `awaiting` 分开。
+- **回执不单独唤起模型**：兼容宿主上，合并或单条回执先暂存在内存，等你下一次主动发消息时随首个请求一起交给模型。之前不会出现在聊天记录里；未消费的内存回执不保证跨重启或插件卸载保留（重启后票据回到「还欠」，目标下次静下来会再报一次）。兼容检查不匹配时，插件告警一次并改用 `followup`，此时仍可能唤起模型。
+- **已归档的会话不会被回执叫醒**：收件方在你归档之后，回执不投、不排队，票据保持打开并记 `undelivered: archived`，日志里也有一条带条数的警告。
+- **`list_sessions` 的完工标记**：目标那轮结束了却没回信，行尾是 `· 已完工（3 分钟前）未回信`（`reply: 'done'`），和「还没回」的 `awaiting` 分开。
 - **三档**：`receipts: 'idle-only'`（默认）/ `'all'`（每次 `turn/end` 都发，长任务会很吵）/ `'off'`（不观察、不记票据）。
 
 ## 独特之处
@@ -162,7 +162,7 @@ Agent a1b2c3d4 sent a message:
 - **回执暂存只在内存里。** 已交给静默暂存队列但尚未消费的批次不保证跨重启或卸载保留；票据此时是 `open` + `deferredAt`，重启后插件会清掉这个记号，目标下次静下来再报一次（宁可重复一次，也不静默吞掉）。合批窗口内还没交接的回执同样只是打开的票据。
 - **归档的收件方不会被回执叫醒，也不会补报。** 恢复归档后不会自动补发那条回执，票据上留着 `undelivered: archived` 作为证据。
 - **若多个 Host 进程指向同一个 mailbox 状态目录，它们共用 `receipts.json`**：A 进程里正在暂存的那批会被 B 进程启动时的清理动作清掉「已暂存」标记，于是那边可能再报一次 —— 结果是**重复一条**，不是丢一条。
-- **不要把 state 目录与 0.17.0 及更早的插件共用**：旧版改写票据只写 `at`/`status`，会抹掉 `owed`（欠账丢失）。同一个 profile 升级即可，不要新老版本指向同一个 `SESSION_MAILBOX_STATE`。
+- **不要让使用不兼容票据格式的实例共用 `SESSION_MAILBOX_STATE`**，否则待发回执的记录可能被覆盖。
 - **合并的条数上限是 `receiptsBatchMax`，但清单本身不截断**：一个窗口内攒到 3 条就立即投，所以正常情况不会很长；把 `receiptsBatchMax` 调很大又让 `receiptsQuietMs` 也很长时，才可能收到一屏长度的汇总。
 - **`receipts: 'off'` 时不记票据，也就不会出现 `reply: 'done'`**（`all` / `idle-only` 都有）。
 - **子代理不能用这些工具**：它们在 `execute` 期被明确拒绝，该用 `send_message` / `list_agents`。
@@ -180,6 +180,7 @@ Agent a1b2c3d4 sent a message:
 - 已知边界全表：[docs/boundaries.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/docs/boundaries.md)
 - 升级 DSH 之后的兼容性自检：[AGENTS.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/AGENTS.md)（`node scripts/compat-check.mjs`，非 0 退出就先别升级）
 - 为什么这么实现、否决过什么：[DESIGN.md](https://github.com/GavinMo1/dsh-session-mailbox/blob/main/DESIGN.md)
+- 版本变化见 [CHANGELOG](CHANGELOG.md)。
 
 ## License
 
