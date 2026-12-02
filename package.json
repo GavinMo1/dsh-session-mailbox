@@ -1,11 +1,11 @@
 {
   "name": "dsh-session-mailbox",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "check": "npm test"
   },
-  "description": "Give DeepSeek Harness sessions a mailbox: eight tools that let one top-level session list, message, rename, compact, create, archive and unlist the sessions and workspaces around it.",
+  "description": "Give DeepSeek Harness sessions a mailbox: nine tools for discovering sessions, sending messages, reading peer replies, and managing sessions and workspaces.",
   "keywords": [
     "dsh",
     "dsh-plugin",
